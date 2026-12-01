@@ -674,6 +674,10 @@ pub struct ConsensusConfig {
     /// Message types that can carry values
     pub value_payload: ValuePayload,
 
+    /// First consensus height that uses `ProposalAndParts` with a `PartsOnly` base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_and_parts_height: Option<u64>,
+
     /// Size of the gossip input queue (number of unique heights).
     /// Controls how many unique future heights of gossip messages
     /// (votes, proposals, proposed values) can be buffered.
@@ -693,12 +697,26 @@ pub struct ConsensusConfig {
     pub queue_per_height_capacity: usize,
 }
 
+impl ConsensusConfig {
+    /// Validate the optional proposal mode activation schedule.
+    pub fn validate_proposal_and_parts_height(&self) -> Result<(), &'static str> {
+        match self.proposal_and_parts_height {
+            Some(0) => Err("proposal_and_parts_height must be positive"),
+            Some(_) if self.value_payload != ValuePayload::PartsOnly => {
+                Err("proposal_and_parts_height requires value_payload = parts-only")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Default for ConsensusConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             p2p: P2pConfig::default(),
             value_payload: ValuePayload::default(),
+            proposal_and_parts_height: None,
             queue_capacity: default_queue_capacity(),
             queue_per_height_capacity: default_queue_per_height_capacity(),
         }
@@ -886,6 +904,28 @@ impl fmt::Display for LogFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_mode_schedule_requires_positive_height_and_parts_only_base() {
+        for value_payload in [
+            ValuePayload::PartsOnly,
+            ValuePayload::ProposalOnly,
+            ValuePayload::ProposalAndParts,
+        ] {
+            for height in [None, Some(0), Some(2)] {
+                let config = ConsensusConfig {
+                    value_payload,
+                    proposal_and_parts_height: height,
+                    ..ConsensusConfig::default()
+                };
+                assert_eq!(
+                    config.validate_proposal_and_parts_height().is_ok(),
+                    height.is_none()
+                        || (height == Some(2) && value_payload == ValuePayload::PartsOnly),
+                );
+            }
+        }
+    }
 
     #[test]
     fn legacy_wal_replay_delay_is_ignored() {

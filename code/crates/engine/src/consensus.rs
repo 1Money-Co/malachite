@@ -19,8 +19,8 @@ use malachitebft_core_consensus::{
     Effect, LivenessMsg, PeerId, Resumable, Resume, SignedConsensusMsg, VoteExtensionError,
 };
 use malachitebft_core_types::{
-    Context, Proposal, Round, Timeout, TimeoutKind, Timeouts, ValidatorProof, ValidatorSet, Value,
-    ValueId, ValueOrigin, ValueResponse as CoreValueResponse, Vote,
+    Context, Height, Proposal, Round, Timeout, TimeoutKind, Timeouts, ValidatorProof, ValidatorSet,
+    Value, ValueId, ValueOrigin, ValuePayload, ValueResponse as CoreValueResponse, Vote,
 };
 use malachitebft_metrics::Metrics;
 use malachitebft_signing::{Signer, Verifier, VerifierExt};
@@ -395,6 +395,15 @@ where
         Ok(())
     }
 
+    fn value_payload_at(&self, height: Ctx::Height) -> ValuePayload {
+        match self.consensus_config.proposal_and_parts_height {
+            Some(activation_height) if height.as_u64() >= activation_height => {
+                ValuePayload::ProposalAndParts
+            }
+            _ => self.params.value_payload,
+        }
+    }
+
     async fn handle_msg(
         &self,
         myself: ActorRef<Msg<Ctx>>,
@@ -469,11 +478,9 @@ where
                         }
                     }
                 };
-                state
-                    .consensus
-                    .as_mut()
-                    .expect("Consensus was initialized")
-                    .set_signing_enabled(signing_enabled);
+                let consensus = state.consensus.as_mut().expect("Consensus was initialized");
+                consensus.params.value_payload = self.value_payload_at(height);
+                consensus.set_signing_enabled(signing_enabled);
 
                 // Update the timeouts
                 state.timeouts = params.timeouts;
@@ -1677,6 +1684,17 @@ where
         myself: ActorRef<Msg<Ctx>>,
         _args: (),
     ) -> Result<State<Ctx>, ActorProcessingErr> {
+        self.consensus_config
+            .validate_proposal_and_parts_height()
+            .map_err(|error| eyre!(error))?;
+        if self.consensus_config.proposal_and_parts_height.is_some()
+            && !self.params.value_payload.parts_only()
+        {
+            return Err(
+                eyre!("proposal_and_parts_height requires a PartsOnly engine base mode").into(),
+            );
+        }
+
         info!("Consensus is starting");
 
         self.network
