@@ -675,7 +675,11 @@ pub struct ConsensusConfig {
     pub value_payload: ValuePayload,
 
     /// First consensus height that uses `ProposalAndParts` with a `PartsOnly` base.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_activation_height",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub proposal_and_parts_height: Option<u64>,
 
     /// Size of the gossip input queue (number of unique heights).
@@ -695,6 +699,27 @@ pub struct ConsensusConfig {
     /// Default: 500
     #[serde(default = "default_queue_per_height_capacity")]
     pub queue_per_height_capacity: usize,
+}
+
+fn deserialize_activation_height<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Match the source type before config can coerce booleans or floats into a height.
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "an unsigned integer activation height")]
+    enum ActivationHeight {
+        Integer(u64),
+        String(String),
+    }
+
+    match Option::<ActivationHeight>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(ActivationHeight::Integer(height)) => Ok(Some(height)),
+        Some(ActivationHeight::String(height)) => {
+            height.parse().map(Some).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 impl ConsensusConfig {
@@ -923,6 +948,34 @@ mod tests {
                     height.is_none()
                         || (height == Some(2) && value_payload == ValuePayload::PartsOnly),
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn proposal_mode_schedule_rejects_non_integer_values() {
+        let config = ConsensusConfig::default();
+        for (height, expected) in [
+            (config::Value::from(2_u64), Some(2)),
+            (config::Value::from("130001"), Some(130001)),
+            (config::Value::from(true), None),
+            (config::Value::from(2.5), None),
+            (config::Value::from("yes"), None),
+            (config::Value::from("-2"), None),
+        ] {
+            let encoded = toml::to_string(&config).unwrap();
+            let result = config::Config::builder()
+                .add_source(config::File::from_str(&encoded, config::FileFormat::Toml))
+                .set_override("proposal_and_parts_height", height)
+                .unwrap()
+                .build()
+                .unwrap()
+                .try_deserialize::<ConsensusConfig>();
+            match expected {
+                Some(expected) => {
+                    assert_eq!(result.unwrap().proposal_and_parts_height, Some(expected))
+                }
+                None => assert!(result.is_err()),
             }
         }
     }
