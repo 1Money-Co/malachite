@@ -10,7 +10,7 @@ use arc_malachitebft_app_channel::app::consensus::{
 use arc_malachitebft_app_channel::app::engine::consensus::Msg as ConsensusActorMsg;
 use arc_malachitebft_app_channel::app::engine::host::{HeightParams, HostMsg};
 use arc_malachitebft_app_channel::app::engine::network::{Msg as EngineNetworkMsg, NetworkEvent};
-use arc_malachitebft_app_channel::app::engine::util::events::Event;
+use arc_malachitebft_app_channel::app::engine::util::events::{Event, RxEvent};
 use arc_malachitebft_app_channel::app::engine::wal::{
     encode_entry, log_entries, Msg as WalMsg, WalEntry,
 };
@@ -22,7 +22,7 @@ use arc_malachitebft_app_channel::app::types::core::{
 use arc_malachitebft_app_channel::app::types::PeerId;
 use arc_malachitebft_app_channel::app::wal::Log;
 use arc_malachitebft_app_channel::{
-    AppMsg, ConsensusContext, EngineBuilder, NetworkMsg, RequestContext, WalContext,
+    AppMsg, ConsensusContext, EngineBuilder, EngineHandle, NetworkMsg, RequestContext, WalContext,
 };
 use malachitebft_config::{ConsensusConfig, ValuePayload, ValueSyncConfig};
 use malachitebft_signing::{Error as SignError, Signer};
@@ -281,6 +281,7 @@ fn reject_decisions(msg: &AppMsg<TestContext>) {
 async fn drive_application(
     mut rx: mpsc::Receiver<AppMsg<TestContext>>,
     validators: ValidatorSet,
+    height: Height,
     mut inspect: impl FnMut(&AppMsg<TestContext>),
 ) {
     while let Some(msg) = rx.recv().await {
@@ -288,7 +289,7 @@ async fn drive_application(
         match msg {
             AppMsg::ConsensusReady { reply } => {
                 let params = HeightParams::new(validators.clone(), LinearTimeouts::default(), None);
-                let _ = reply.send((Height::new(1), params));
+                let _ = reply.send((height, params));
             }
             AppMsg::StartedRound { reply_value, .. } => {
                 let _ = reply_value.send(Vec::new());
@@ -374,6 +375,7 @@ async fn run_fault_scenario_with_quorum(
     let mut app = tokio::spawn(drive_application(
         channels.consensus,
         validators,
+        Height::new(1),
         move |msg| {
             if !expect_decision || !matches!(msg, AppMsg::Decided { .. }) {
                 reject_decisions(msg);
@@ -505,10 +507,16 @@ struct ReproposalRun {
     appends: Vec<RecordedAppend>,
     certificate_votes: Vec<SignedVote<TestContext>>,
     expected_reproposal: SignedProposal<TestContext>,
+    published_reproposal: Option<SignedProposal<TestContext>>,
 }
 
-async fn run_reproposal(fault: Fault, rebuilt_vote_type: VoteType) -> eyre::Result<ReproposalRun> {
-    let height = Height::new(1);
+async fn run_reproposal(
+    fault: Fault,
+    rebuilt_vote_type: VoteType,
+    at_height: u64,
+    proposal_and_parts_height: Option<u64>,
+) -> eyre::Result<ReproposalRun> {
+    let height = Height::new(at_height);
     let locked_round = Round::new(0);
     let reproposal_round = Round::new(1);
     let value = Value::new(17);
@@ -545,6 +553,7 @@ async fn run_reproposal(fault: Fault, rebuilt_vote_type: VoteType) -> eyre::Resu
         consensus: ConsensusConfig {
             // Ordinary proposals in PartsOnly mode have no signed proposal WAL entry.
             value_payload: ValuePayload::PartsOnly,
+            proposal_and_parts_height,
             ..ConsensusConfig::default()
         },
         value_sync: ValueSyncConfig::default(),
@@ -574,6 +583,7 @@ async fn run_reproposal(fault: Fault, rebuilt_vote_type: VoteType) -> eyre::Resu
     let app = tokio::spawn(drive_application(
         channels.consensus,
         validators,
+        height,
         move |msg| {
             reject_decisions(msg);
             if let AppMsg::RestreamProposal {
@@ -608,6 +618,26 @@ async fn run_reproposal(fault: Fault, rebuilt_vote_type: VoteType) -> eyre::Resu
     })
     .await
     .expect("start the round with the original proposal");
+    let peer = PeerId::random();
+    if proposal_and_parts_height.is_some_and(|activation| at_height >= activation) {
+        let (_, proposer_key) = keys
+            .iter()
+            .find(|(validator, _)| validator.address == proposer)
+            .unwrap();
+        let initial_proposal = Ed25519Signer::new(proposer_key.clone())
+            .sign_proposal(Proposal::new(
+                height,
+                locked_round,
+                value.clone(),
+                Round::Nil,
+                proposer,
+            ))
+            .await?;
+        consensus.cast(ConsensusActorMsg::NetworkEvent(NetworkEvent::Proposal(
+            peer,
+            initial_proposal,
+        )))?;
+    }
     consensus
         .cast(ConsensusActorMsg::ReceivedProposedValue(
             ProposedValue {
@@ -623,7 +653,6 @@ async fn run_reproposal(fault: Fault, rebuilt_vote_type: VoteType) -> eyre::Resu
         .expect("deliver the original proposal");
 
     let mut certificate_votes = Vec::new();
-    let peer = PeerId::random();
     for ((validator, key), vote_type) in keys
         .iter()
         .filter(|(validator, _)| validator.address != local)
@@ -733,6 +762,17 @@ async fn run_reproposal(fault: Fault, rebuilt_vote_type: VoteType) -> eyre::Resu
             .expect("receive Restream");
     }
 
+    let published_reproposal = if fault == Fault::Observe {
+        // Restream precedes publication. Querying the actor also waits for publication to finish.
+        ractor::call_t!(consensus, ConsensusActorMsg::DumpState, 2_000)?;
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            Event::Published(SignedConsensusMsg::Proposal(proposal)) => Some(proposal),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
     tokio::time::timeout(wait, engine.shutdown(None)).await??;
     engine.handle.await?;
     app.await?;
@@ -741,12 +781,13 @@ async fn run_reproposal(fault: Fault, rebuilt_vote_type: VoteType) -> eyre::Resu
         appends,
         certificate_votes,
         expected_reproposal,
+        published_reproposal,
     })
 }
 
 #[tokio::test]
 async fn parts_only_reproposal_persists_the_signed_proposal() -> eyre::Result<()> {
-    let run = run_reproposal(Fault::Observe, VoteType::Prevote).await?;
+    let run = run_reproposal(Fault::Observe, VoteType::Prevote, 1, None).await?;
     let proposals: Vec<_> = run
         .appends
         .iter()
@@ -764,15 +805,27 @@ async fn parts_only_reproposal_persists_the_signed_proposal() -> eyre::Result<()
 }
 
 #[tokio::test]
+async fn scheduled_proposal_mode_preserves_defined_round_restream() -> eyre::Result<()> {
+    let legacy = run_reproposal(Fault::Observe, VoteType::Prevote, 2, Some(3)).await?;
+    assert!(legacy.published_reproposal.is_none());
+    let activated = run_reproposal(Fault::Observe, VoteType::Prevote, 3, Some(3)).await?;
+    assert_eq!(
+        activated.published_reproposal,
+        Some(activated.expected_reproposal)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_reproposal_flush_stops_before_restream() -> eyre::Result<()> {
-    run_reproposal(Fault::FlushBeforeRestream, VoteType::Prevote).await?;
+    run_reproposal(Fault::FlushBeforeRestream, VoteType::Prevote, 1, None).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn round_certificate_persists_rebuilt_votes_before_the_reproposal() -> eyre::Result<()> {
     for vote_type in [VoteType::Prevote, VoteType::Precommit] {
-        let run = run_reproposal(Fault::Observe, vote_type).await?;
+        let run = run_reproposal(Fault::Observe, vote_type, 1, None).await?;
         let before_reproposal: Vec<_> = run
             .appends
             .iter()
@@ -1105,6 +1158,175 @@ impl ProposalModeFixture {
     }
 }
 
+#[tokio::test]
+async fn scheduled_proposal_mode_crosses_height_with_buffered_proposal() -> eyre::Result<()> {
+    for capacity in [0, 1] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("consensus.wal");
+        let fixture = ProposalModeFixture::new(3);
+        let activation = fixture.proposed_value.height;
+        let before_activation = Height::new(2);
+        let legacy = ProposalModeFixture::new(2);
+        let config = ConsensusConfig {
+            value_payload: ValuePayload::PartsOnly,
+            proposal_and_parts_height: Some(3),
+            queue_capacity: capacity,
+            ..ConsensusConfig::default()
+        };
+        let (engine, actor, app, mut events, _) =
+            start_proposal_mode_fixture(&path, &fixture, before_activation, config).await?;
+        wait_for_round(&mut events, before_activation).await?;
+
+        let peer = PeerId::random();
+        let future_proposal = fixture.sign_proposal().await?;
+        for proposal in [legacy.sign_proposal().await?, future_proposal.clone()] {
+            actor.cast(ConsensusActorMsg::NetworkEvent(NetworkEvent::Proposal(
+                peer, proposal,
+            )))?;
+        }
+        let state = ractor::call_t!(actor, ConsensusActorMsg::DumpState, 2_000)?.unwrap();
+        assert_eq!(state.input_queue.len(), capacity);
+
+        actor.cast(ConsensusActorMsg::StartHeight(
+            activation,
+            HeightParams::new(fixture.validators.clone(), LinearTimeouts::default(), None),
+        ))?;
+        wait_for_round(&mut events, activation).await?;
+
+        let mut unrelated = fixture.proposed_value.clone();
+        unrelated.value = Value::new(13);
+        actor.cast(ConsensusActorMsg::ReceivedProposedValue(
+            unrelated,
+            ValueOrigin::Consensus,
+        ))?;
+        let state = ractor::call_t!(actor, ConsensusActorMsg::DumpState, 2_000)?.unwrap();
+        assert!(state.last_signed_prevote.is_none());
+
+        // With a disabled queue, the peer must retransmit its proposal at the current height.
+        if capacity == 0 {
+            actor.cast(ConsensusActorMsg::NetworkEvent(NetworkEvent::Proposal(
+                peer,
+                future_proposal,
+            )))?;
+        }
+        actor.cast(ConsensusActorMsg::ReceivedProposedValue(
+            fixture.proposed_value.clone(),
+            ValueOrigin::Consensus,
+        ))?;
+        let state = ractor::call_t!(actor, ConsensusActorMsg::DumpState, 2_000)?.unwrap();
+        assert_eq!(
+            state.last_signed_prevote,
+            Some(fixture.sign_prevote().await?)
+        );
+
+        engine.shutdown(None).await?;
+        engine.handle.await?;
+        app.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn proposal_mode_replay_disables_signing_when_wal_is_ahead() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("consensus.wal");
+    let fixture = ProposalModeFixture::new(1);
+    seed_fixture_at(
+        &path,
+        2,
+        [WalEntry::Timeout(Timeout::propose(Round::new(0)))],
+    )?;
+    let config = ConsensusConfig {
+        value_payload: ValuePayload::PartsOnly,
+        proposal_and_parts_height: Some(2),
+        ..ConsensusConfig::default()
+    };
+    let height = fixture.proposed_value.height;
+    let (engine, actor, app, mut events, calls) =
+        start_proposal_mode_fixture(&path, &fixture, height, config).await?;
+    wait_for_round(&mut events, height).await?;
+
+    actor.cast(ConsensusActorMsg::ReceivedProposedValue(
+        fixture.proposed_value,
+        ValueOrigin::Consensus,
+    ))?;
+    let state = ractor::call_t!(actor, ConsensusActorMsg::DumpState, 2_000)?.unwrap();
+    assert!(!state.params.enabled);
+    assert!(state.last_signed_prevote.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    engine.shutdown(None).await?;
+    engine.handle.await?;
+    app.await?;
+    Ok(())
+}
+
+async fn start_proposal_mode_fixture(
+    path: &std::path::Path,
+    fixture: &ProposalModeFixture,
+    height: Height,
+    consensus: ConsensusConfig,
+) -> eyre::Result<(
+    EngineHandle,
+    ActorRef<ConsensusActorMsg<TestContext>>,
+    tokio::task::JoinHandle<()>,
+    RxEvent<TestContext>,
+    Arc<AtomicUsize>,
+)> {
+    let (network, _) = Actor::spawn(None, NetworkSink, ()).await?;
+    let (tx_network, _rx_network) = mpsc::channel::<NetworkMsg<TestContext>>(1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let config = Config {
+        moniker: format!("scheduled-proposal-{}", consensus.queue_capacity),
+        consensus,
+        value_sync: ValueSyncConfig::default(),
+    };
+
+    let (channels, engine) = EngineBuilder::new(TestContext::default(), config)
+        .with_default_wal(WalContext::new(path.to_owned(), ProtobufCodec))
+        .with_custom_network(network, tx_network)
+        .with_no_sync()
+        .with_default_consensus(ConsensusContext::new_validator(
+            fixture.local,
+            Box::new(Ed25519Verifier),
+            Box::new(CountingSigner {
+                inner: Ed25519Signer::new(fixture.local_key.clone()),
+                calls: Arc::clone(&calls),
+            }),
+        ))
+        .with_default_request(RequestContext::new(1))
+        .build()
+        .await?;
+    let actor = engine
+        .actor
+        .get_cell()
+        .get_children()
+        .into_iter()
+        .find(|child| child.is_message_type_of::<ConsensusActorMsg<TestContext>>() == Some(true))
+        .expect("engine supervises consensus")
+        .into();
+    let events = channels.events.subscribe();
+    let app = tokio::spawn(drive_application(
+        channels.consensus,
+        fixture.validators.clone(),
+        height,
+        reject_decisions,
+    ));
+    Ok((engine, actor, app, events, calls))
+}
+
+async fn wait_for_round(events: &mut RxEvent<TestContext>, height: Height) -> eyre::Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(events.recv().await?, Event::StartedRound(h, r, _, _) if h == height && r == Round::new(0)) {
+                return Ok::<_, tokio::sync::broadcast::error::RecvError>(());
+            }
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 fn seed_fixture(
     path: &std::path::Path,
     entries: impl IntoIterator<Item = WalEntry<TestContext>>,
@@ -1334,7 +1556,12 @@ async fn run_startup_liveness_scenario(fault: Fault) {
             .send((Height::new(1), params))
             .expect("start consensus after enqueueing restart");
     }
-    let app = tokio::spawn(drive_application(requests, validators, reject_decisions));
+    let app = tokio::spawn(drive_application(
+        requests,
+        validators,
+        Height::new(1),
+        reject_decisions,
+    ));
 
     tokio::time::timeout(Duration::from_secs(2), probe.reached.notified())
         .await

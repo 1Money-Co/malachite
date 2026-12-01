@@ -19,6 +19,7 @@ pub struct TestParams {
     pub txs_per_part: usize,
     pub vote_extensions: Option<ByteSize>,
     pub value_payload: ValuePayload,
+    pub proposal_and_parts_height: Option<u64>,
     pub max_retain_blocks: usize,
     pub stable_block_times: bool,
     pub max_response_size: ByteSize,
@@ -48,6 +49,7 @@ impl Default for TestParams {
             txs_per_part: 256,
             vote_extensions: None,
             value_payload: ValuePayload::ProposalAndParts,
+            proposal_and_parts_height: None,
             max_retain_blocks: 50,
             stable_block_times: true,
             max_response_size: ByteSize::mib(1),
@@ -71,6 +73,7 @@ impl TestParams {
         config.consensus.p2p.protocol = self.protocol;
         config.consensus.p2p.rpc_max_size = self.rpc_max_size;
         config.consensus.value_payload = self.value_payload;
+        config.consensus.proposal_and_parts_height = self.proposal_and_parts_height;
         config.consensus.p2p.discovery.enabled = self.enable_discovery;
 
         // When discovery is enabled, set reasonable defaults for outbound peers
