@@ -547,6 +547,7 @@ where
                     && !state.proposal_mode_activated
                 {
                     info!(
+                        target: "malachitebft::proposal_mode",
                         %height,
                         ?value_payload,
                         proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
@@ -1714,6 +1715,7 @@ where
         }
 
         info!(
+            target: "malachitebft::proposal_mode",
             value_payload = ?self.params.value_payload,
             proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
             "Consensus is starting"
