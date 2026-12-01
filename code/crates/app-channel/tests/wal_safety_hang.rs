@@ -1001,6 +1001,53 @@ async fn proposal_mode_replay_halts_for_fixed_proposal_and_parts() -> eyre::Resu
 }
 
 #[tokio::test]
+async fn proposal_mode_replay_halts_before_completion_on_recorded_conflict() -> eyre::Result<()> {
+    for value_payload in [ValuePayload::ProposalAndParts, ValuePayload::PartsOnly] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("consensus.wal");
+        let fixture = ProposalModeFixture::new(1);
+        let expected = SignedConsensusMsg::Vote(fixture.sign_prevote().await?);
+        // Persist a synthetic timeout to exercise the signing guard during replay.
+        seed_fixture(
+            &path,
+            [
+                WalEntry::ProposedValue(fixture.proposed_value.clone()),
+                WalEntry::ConsensusMsg(expected.clone()),
+                WalEntry::Timeout(Timeout::propose(fixture.proposed_value.round)),
+            ],
+        )?;
+        let legacy = value_payload == ValuePayload::PartsOnly;
+        let config = ConsensusConfig {
+            value_payload,
+            proposal_and_parts_height: legacy.then_some(2),
+            ..ConsensusConfig::default()
+        };
+        let expectation = if legacy {
+            ReplayExpectation::Complete
+        } else {
+            ReplayExpectation::ConflictDuringReplay
+        };
+        let (published, signatures, entries) = replay_at(
+            &path,
+            &fixture.validators,
+            fixture.local,
+            &fixture.local_key,
+            config,
+            fixture.proposed_value.height,
+            expectation,
+        )
+        .await?;
+        assert_eq!((signatures, entries), (0, 3));
+        if legacy {
+            assert_eq!(published, [expected]);
+        } else {
+            assert!(published.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn proposal_mode_replay_reuses_parts_only_prevote_below_activation() -> eyre::Result<()> {
     assert_proposal_mode_reuses_prevote(1).await
 }
@@ -1152,7 +1199,7 @@ impl ProposalModeFixture {
             &self.local_key,
             config,
             self.proposed_value.height,
-            false,
+            ReplayExpectation::Complete,
         )
         .await
     }
@@ -1369,10 +1416,21 @@ async fn replay_fixture(
         private_key,
         consensus,
         Height::new(1),
-        wait_for_conflict,
+        if wait_for_conflict {
+            ReplayExpectation::ConflictAfterReplay
+        } else {
+            ReplayExpectation::Complete
+        },
     )
     .await?;
     Ok((published.len(), signatures, entries))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayExpectation {
+    Complete,
+    ConflictDuringReplay,
+    ConflictAfterReplay,
 }
 
 async fn replay_at(
@@ -1382,13 +1440,13 @@ async fn replay_at(
     private_key: &PrivateKey,
     consensus: ConsensusConfig,
     height: Height,
-    wait_for_conflict: bool,
+    expectation: ReplayExpectation,
 ) -> eyre::Result<(Vec<SignedConsensusMsg<TestContext>>, usize, usize)> {
     let (network, _) = Actor::spawn(None, NetworkSink, ()).await?;
     let (tx_network, _rx_network) = mpsc::channel::<NetworkMsg<TestContext>>(1);
     let calls = Arc::new(AtomicUsize::new(0));
     let moniker = format!(
-        "replay-signatures-{:?}-{wait_for_conflict}",
+        "replay-signatures-{:?}-{expectation:?}",
         consensus.value_payload
     );
     let config = Config {
@@ -1419,7 +1477,7 @@ async fn replay_at(
             match request {
                 AppMsg::ConsensusReady { reply } => {
                     let mut timeouts = LinearTimeouts::default();
-                    if wait_for_conflict {
+                    if expectation == ReplayExpectation::ConflictAfterReplay {
                         timeouts.propose = Duration::from_millis(50);
                     }
                     let params = HeightParams::new(validators.clone(), timeouts, None);
@@ -1435,41 +1493,41 @@ async fn replay_at(
             }
         }
     });
-    let mut published = tokio::time::timeout(Duration::from_secs(2), async {
+    let expected_metric =
+        format!("malachitebft_core_consensus_node_safety_failure{{moniker=\"{moniker}\"}} 1");
+    let published = tokio::time::timeout(Duration::from_secs(2), async {
         let mut published = Vec::new();
+        let mut replay_complete = false;
+        let mut metric_tick = tokio::time::interval(Duration::from_millis(10));
+
         loop {
-            match events.recv().await? {
-                Event::Published(message) => published.push(message),
-                Event::WalReplayDone(replayed_height) => {
-                    assert_eq!(replayed_height, height);
-                    return Ok::<_, tokio::sync::broadcast::error::RecvError>(published);
+            tokio::select! {
+                biased;
+                event = events.recv() => match event? {
+                    Event::Published(message) => published.push(message),
+                    Event::WalReplayDone(replayed_height) => {
+                        assert_eq!(replayed_height, height);
+                        assert_ne!(expectation, ReplayExpectation::ConflictDuringReplay);
+                        replay_complete = true;
+                        if expectation == ReplayExpectation::Complete {
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+                _ = metric_tick.tick(), if expectation != ReplayExpectation::Complete => {
+                    let mut output = String::new();
+                    metrics::export(&mut output);
+                    if output.lines().any(|line| line == expected_metric) {
+                        assert_eq!(replay_complete, expectation == ReplayExpectation::ConflictAfterReplay);
+                        break;
+                    }
                 }
-                _ => {}
             }
         }
+        Ok::<_, tokio::sync::broadcast::error::RecvError>(published)
     })
     .await??;
-    if wait_for_conflict {
-        let expected =
-            format!("malachitebft_core_consensus_node_safety_failure{{moniker=\"{moniker}\"}} 1");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let mut output = String::new();
-                metrics::export(&mut output);
-                if output.lines().any(|line| line == expected) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-        published.extend(
-            std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
-                Event::Published(message) => Some(message),
-                _ => None,
-            }),
-        );
-    }
     let signatures = calls.load(Ordering::SeqCst);
     engine.shutdown(None).await?;
     engine.handle.await?;
