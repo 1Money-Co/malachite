@@ -1371,6 +1371,39 @@ async fn scheduled_proposal_mode_queues_future_proposal_after_legacy_restart() -
 }
 
 #[tokio::test]
+async fn delayed_commit_acknowledgement_does_not_stop_consensus() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("consensus.wal");
+    let fixture = ProposalModeFixture::new(3);
+    let committed_height = Height::new(2);
+    let next_height = fixture.proposed_value.height;
+    let (engine, actor, app, mut events, _) = start_proposal_mode_fixture(
+        &path,
+        &fixture,
+        committed_height,
+        ConsensusConfig::default(),
+    )
+    .await?;
+    wait_for_round(&mut events, committed_height).await?;
+
+    actor.cast(ConsensusActorMsg::StartHeight(
+        next_height,
+        HeightParams::new(fixture.validators.clone(), LinearTimeouts::default(), None),
+    ))?;
+    wait_for_round(&mut events, next_height).await?;
+
+    // The independently forwarded commit acknowledgement can arrive after StartHeight.
+    actor.cast(ConsensusActorMsg::DecisionCommitted(committed_height))?;
+    let state = ractor::call_t!(actor, ConsensusActorMsg::DumpState, 2_000)?.unwrap();
+    assert_eq!(state.consensus.height, next_height);
+
+    engine.shutdown(None).await?;
+    engine.handle.await?;
+    app.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn proposal_mode_replay_disables_signing_when_wal_is_ahead() -> eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("consensus.wal");

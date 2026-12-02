@@ -823,15 +823,17 @@ where
             }
 
             Msg::DecisionCommitted(height) => {
-                // The application has confirmed that the decision has been committed.
-                // Notify the sync actor so it can advertise this height to peers.
-                self.sync.send(SyncMsg::Decided(height));
-
-                debug_assert_eq!(
-                    height,
-                    state.height(),
-                    "DecisionCommitted height must match current state height"
+                let current_height = state.height();
+                debug_assert!(
+                    height <= current_height,
+                    "DecisionCommitted height {height} exceeds current height {current_height}"
                 );
+
+                // The app's commit acknowledgement can arrive after it starts the next height.
+                // In that case StartedHeight has already informed sync of the committed tip.
+                if height == current_height {
+                    self.sync.send(SyncMsg::Decided(height));
+                }
 
                 Ok(())
             }
