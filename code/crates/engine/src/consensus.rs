@@ -414,7 +414,7 @@ where
             value_payload = ?self.value_payload_at(height),
             proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
             %error,
-            "WAL signing conflict: verify the proposal mode and activation height against the original configuration"
+            "WAL signing conflict. A changed proposal mode or activation height is one possible cause"
         );
         error.to_string()
     }

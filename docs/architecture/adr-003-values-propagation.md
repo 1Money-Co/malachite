@@ -173,9 +173,10 @@ and every later height. Omitting the schedule selects the configured fixed mode.
 
 Roll out the same effective schedule to every validator before any validator can enter `H`. Verify
 `proposal_mode_configured` in each validator's startup log and allow time to stop a voting quorum before
-`H - 1` finalizes if validators are missing or disagree on the schedule. Cancel or reschedule only once you
-have confirmed that all validators are still below `H` and prevented them from crossing it during reconfiguration.
-After any validator reaches `H`, retain the agreed height for that chain, including on lagging nodes and restarts.
+`H - 1` finalizes if validators are missing or disagree on the schedule. Cancel only while all validators are
+held below the configured height. To reschedule, hold every validator strictly below both the old and new
+heights throughout reconfiguration. After any validator reaches `H`, retain the agreed height for that chain,
+including on lagging nodes and restarts.
 
 A mismatched schedule or base mode can make a validator re-derive a different signing choice at the WAL's
 height. The WAL signing guard halts consensus on a conflict. The `malachitebft::proposal_mode` error reports the

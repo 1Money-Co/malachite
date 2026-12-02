@@ -1298,7 +1298,7 @@ impl ProposalModeFixture {
 }
 
 #[tokio::test]
-async fn scheduled_proposal_mode_crosses_height_with_buffered_proposal() -> eyre::Result<()> {
+async fn scheduled_proposal_mode_queues_future_proposal_after_legacy_restart() -> eyre::Result<()> {
     for capacity in [0, 1] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("consensus.wal");
@@ -1319,13 +1319,7 @@ async fn scheduled_proposal_mode_crosses_height_with_buffered_proposal() -> eyre
         };
         let (engine, actor, app, mut events, _) =
             start_proposal_mode_fixture(&path, &fixture, before_activation, config).await?;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if matches!(events.recv().await?, Event::WalReplayBegin(h, 1) if h == before_activation) {
-                    break Ok::<_, tokio::sync::broadcast::error::RecvError>(());
-                }
-            }
-        }).await??;
+        wait_for_round(&mut events, before_activation).await?;
 
         let peer = PeerId::random();
         let future_proposal = fixture.sign_proposal().await?;
@@ -1334,15 +1328,6 @@ async fn scheduled_proposal_mode_crosses_height_with_buffered_proposal() -> eyre
                 peer, proposal,
             )))?;
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if matches!(events.recv().await?, Event::WalReplayDone(h) if h == before_activation)
-                {
-                    break Ok::<_, tokio::sync::broadcast::error::RecvError>(());
-                }
-            }
-        })
-        .await??;
         let state = ractor::call_t!(actor, ConsensusActorMsg::DumpState, 2_000)?.unwrap();
         assert_eq!(state.input_queue.len(), capacity);
 
