@@ -76,6 +76,12 @@ timeout_rebroadcast = "5s"
 # Override with MALACHITE__CONSENSUS__VALUE_PAYLOAD env variable
 value_payload = "parts-only"
 
+# Optional first height using proposal-and-parts with a parts-only base.
+# Configure the same height on all validators before any enters it.
+# Change or remove the schedule only while all validators are held below activation.
+# Override with MALACHITE__CONSENSUS__PROPOSAL_AND_PARTS_HEIGHT
+# proposal_and_parts_height = 10000
+
 # VoteSync configuration options
 [consensus.vote_sync]
 # The mode of vote synchronization

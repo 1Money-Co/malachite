@@ -1047,6 +1047,98 @@ async fn proposal_mode_replay_halts_before_completion_on_recorded_conflict() -> 
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for CapturedLog {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn proposal_mode_schedule_changes_report_replay_conflicts() -> eyre::Result<()> {
+    for (activation, recorded_value, expected_mode) in [
+        (Some(2), NilOrVal::Val(ValueId::new(12)), "ProposalAndParts"),
+        (None, NilOrVal::Nil, "PartsOnly"),
+    ] {
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("consensus.wal");
+        let fixture = ProposalModeFixture::new(2);
+        let height = fixture.proposed_value.height;
+        let round = fixture.proposed_value.round;
+        let recorded = Ed25519Signer::new(fixture.local_key.clone())
+            .sign_vote(Vote::new_prevote(
+                height,
+                round,
+                recorded_value,
+                fixture.local,
+            ))
+            .await?;
+        seed_fixture_at(
+            &path,
+            2,
+            [
+                WalEntry::ProposedValue(fixture.proposed_value.clone()),
+                WalEntry::ConsensusMsg(SignedConsensusMsg::Vote(recorded)),
+                WalEntry::Timeout(Timeout::propose(round)),
+            ],
+        )?;
+        let config = ConsensusConfig {
+            value_payload: ValuePayload::PartsOnly,
+            proposal_and_parts_height: activation,
+            ..ConsensusConfig::default()
+        };
+        let (published, signatures, entries) = replay_at(
+            &path,
+            &fixture.validators,
+            fixture.local,
+            &fixture.local_key,
+            config,
+            height,
+            ReplayExpectation::ConflictDuringReplay,
+        )
+        .await?;
+        assert!(published.is_empty());
+        assert_eq!((signatures, entries), (0, 3));
+
+        let bytes = captured.0.lock().unwrap();
+        let logs = std::str::from_utf8(&bytes)?;
+        let diagnostic = logs
+            .lines()
+            .find(|line| {
+                line.contains("malachitebft::proposal_mode")
+                    && line.contains("WAL signing conflict")
+            })
+            .expect("missing operational context for WAL signing conflict");
+        assert!(diagnostic.contains("height=2"), "{diagnostic}");
+        assert!(
+            diagnostic.contains(&format!("value_payload={expected_mode}")),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains(&format!("proposal_and_parts_height={activation:?}")),
+            "{diagnostic}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn proposal_mode_replay_reuses_parts_only_prevote_below_activation() -> eyre::Result<()> {
     assert_proposal_mode_reuses_prevote(1).await
@@ -1214,6 +1306,11 @@ async fn scheduled_proposal_mode_crosses_height_with_buffered_proposal() -> eyre
         let activation = fixture.proposed_value.height;
         let before_activation = Height::new(2);
         let legacy = ProposalModeFixture::new(2);
+        seed_fixture_at(
+            &path,
+            2,
+            [WalEntry::Timeout(Timeout::propose(Round::new(0)))],
+        )?;
         let config = ConsensusConfig {
             value_payload: ValuePayload::PartsOnly,
             proposal_and_parts_height: Some(3),
@@ -1222,7 +1319,13 @@ async fn scheduled_proposal_mode_crosses_height_with_buffered_proposal() -> eyre
         };
         let (engine, actor, app, mut events, _) =
             start_proposal_mode_fixture(&path, &fixture, before_activation, config).await?;
-        wait_for_round(&mut events, before_activation).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(events.recv().await?, Event::WalReplayBegin(h, 1) if h == before_activation) {
+                    break Ok::<_, tokio::sync::broadcast::error::RecvError>(());
+                }
+            }
+        }).await??;
 
         let peer = PeerId::random();
         let future_proposal = fixture.sign_proposal().await?;
@@ -1231,6 +1334,15 @@ async fn scheduled_proposal_mode_crosses_height_with_buffered_proposal() -> eyre
                 peer, proposal,
             )))?;
         }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(events.recv().await?, Event::WalReplayDone(h) if h == before_activation)
+                {
+                    break Ok::<_, tokio::sync::broadcast::error::RecvError>(());
+                }
+            }
+        })
+        .await??;
         let state = ractor::call_t!(actor, ConsensusActorMsg::DumpState, 2_000)?.unwrap();
         assert_eq!(state.input_queue.len(), capacity);
 
@@ -1446,8 +1558,8 @@ async fn replay_at(
     let (tx_network, _rx_network) = mpsc::channel::<NetworkMsg<TestContext>>(1);
     let calls = Arc::new(AtomicUsize::new(0));
     let moniker = format!(
-        "replay-signatures-{:?}-{expectation:?}",
-        consensus.value_payload
+        "replay-signatures-{:?}-{:?}-{expectation:?}",
+        consensus.value_payload, consensus.proposal_and_parts_height
     );
     let config = Config {
         moniker: moniker.clone(),

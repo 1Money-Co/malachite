@@ -155,6 +155,33 @@ When processing each of these inputs, the consensus core may produce various eff
 Here, the focus is limited to interactions related to value propagation and how they
 differ depending on the selected mode of operation. Towards this goal, in the following sections, the `height` , `round`, `valid_round`, and `value_origin` fields are omitted from the inputs.
 
+### Schedule activation at a consensus height
+
+To transition a running `PartsOnly` chain to `ProposalAndParts`, choose a positive consensus height `H`.
+Use the following consensus settings, with `10000` replaced by the agreed height.
+
+```toml
+[consensus]
+value_payload = "parts-only"
+proposal_and_parts_height = 10000
+```
+
+The test application also accepts `MALACHITE__CONSENSUS__PROPOSAL_AND_PARTS_HEIGHT`. Applications embedding the
+engine provide the equivalent `ConsensusConfig` and may have their own configuration loader. The engine reads the
+schedule at startup. It uses `PartsOnly` below `H`, including during WAL replay, and `ProposalAndParts` at `H`
+and every later height. Omitting the schedule selects the configured fixed mode.
+
+Roll out the same effective schedule to every validator before any validator can enter `H`. Verify
+`proposal_mode_configured` in each validator's startup log and allow time to stop a voting quorum before
+`H - 1` finalizes if validators are missing or disagree on the schedule. Cancel or reschedule only once you
+have confirmed that all validators are still below `H` and prevented them from crossing it during reconfiguration.
+After any validator reaches `H`, retain the agreed height for that chain, including on lagging nodes and restarts.
+
+A mismatched schedule or base mode can make a validator re-derive a different signing choice at the WAL's
+height. The WAL signing guard halts consensus on a conflict. The `malachitebft::proposal_mode` error reports the
+effective mode and configured height. Compare those settings with the configuration used to sign at that height
+and preserve the existing WAL, its companion files, and the application database while investigating.
+
 ### Possible value types for Consensus Core?
 
 The concrete value type is defined by the context `Ctx` and is passed to consensus as a type parameter. Each application using Malachite will define its own concrete value type.

@@ -407,6 +407,18 @@ where
         }
     }
 
+    fn report_wal_signing_conflict(&self, height: Ctx::Height, error: io::Error) -> String {
+        error!(
+            target: "malachitebft::proposal_mode",
+            %height,
+            value_payload = ?self.value_payload_at(height),
+            proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
+            %error,
+            "WAL signing conflict: verify the proposal mode and activation height against the original configuration"
+        );
+        error.to_string()
+    }
+
     async fn handle_msg(
         &self,
         myself: ActorRef<Msg<Ctx>>,
@@ -645,7 +657,12 @@ where
 
                         let height = proposal.height();
                         if self.value_payload_at(height).parts_only() {
-                            error!(%from, %height, "Properly configured peer should never send proposal messages in BlockPart mode");
+                            warn!(
+                                %from,
+                                %height,
+                                proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
+                                "Ignoring explicit proposal at a PartsOnly height"
+                            );
                             return Ok(());
                         }
 
@@ -1224,7 +1241,7 @@ where
                     let recorded = hang_on_safety_failure(
                         &self.node,
                         async { index.proposal(&proposal) },
-                        |error| error.to_string(),
+                        |error| self.report_wal_signing_conflict(proposal.height(), error),
                     )
                     .await;
                     if let Some(recorded) = recorded {
@@ -1270,7 +1287,7 @@ where
                 if let Some(index) = state.replay_index.as_ref() {
                     let recorded =
                         hang_on_safety_failure(&self.node, async { index.vote(&vote) }, |error| {
-                            error.to_string()
+                            self.report_wal_signing_conflict(vote.height(), error)
                         })
                         .await;
                     if let Some(recorded) = recorded {
@@ -1714,12 +1731,15 @@ where
             );
         }
 
-        info!(
-            target: "malachitebft::proposal_mode",
-            value_payload = ?self.params.value_payload,
-            proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
-            "Consensus is starting"
-        );
+        info!("Consensus is starting");
+        if let Some(proposal_and_parts_height) = self.consensus_config.proposal_and_parts_height {
+            info!(
+                target: "malachitebft::proposal_mode",
+                value_payload = ?self.params.value_payload,
+                proposal_and_parts_height,
+                "proposal_mode_configured"
+            );
+        }
 
         self.network
             .cast(NetworkMsg::Subscribe(Box::new(myself.clone())))?;

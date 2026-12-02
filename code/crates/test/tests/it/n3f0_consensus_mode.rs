@@ -5,7 +5,7 @@ use std::time::Duration;
 use malachitebft_app::events::Event;
 use malachitebft_config::ValuePayload;
 use malachitebft_core_consensus::SignedConsensusMsg;
-use malachitebft_core_types::Proposal as _;
+use malachitebft_core_types::{Proposal as _, ValueOrigin};
 
 use crate::{HandlerResult, TestBuilder, TestParams};
 
@@ -90,4 +90,55 @@ async fn scheduled_proposal_mode_switches_live_network() {
         .run_with_params(Duration::from_secs(30), params)
         .await;
     assert!(published_at_activation.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn lagging_node_syncs_across_proposal_mode_activation() {
+    const ACTIVATION: u64 = 3;
+    let mut test = TestBuilder::<(bool, bool)>::new();
+    for _ in 0..2 {
+        test.add_node()
+            .with_voting_power(10)
+            .start()
+            .wait_until(ACTIVATION + 4)
+            .success();
+    }
+
+    test.add_node()
+        .full_node()
+        .disable_consensus()
+        .start_after(1, Duration::from_secs(2))
+        .on_event(|event, (legacy, activated)| {
+            match event {
+                Event::ReceivedProposedValue(value, ValueOrigin::Sync) => {
+                    let height = value.height.as_u64();
+                    *legacy |= height == ACTIVATION - 1;
+                    *activated |= height == ACTIVATION;
+                }
+                Event::Decided { commit_certificate }
+                    if commit_certificate.height.as_u64() == ACTIVATION + 1 =>
+                {
+                    assert!(
+                        *legacy && *activated,
+                        "expected certified sync on both sides of activation"
+                    );
+                    return Ok(HandlerResult::ContinueTest);
+                }
+                _ => {}
+            }
+            Ok(HandlerResult::WaitForNextEvent)
+        })
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(30),
+            TestParams {
+                enable_value_sync: true,
+                value_payload: ValuePayload::PartsOnly,
+                proposal_and_parts_height: Some(ACTIVATION),
+                ..TestParams::default()
+            },
+        )
+        .await;
 }

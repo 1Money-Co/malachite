@@ -675,6 +675,9 @@ pub struct ConsensusConfig {
     pub value_payload: ValuePayload,
 
     /// First consensus height that uses `ProposalAndParts` with a `PartsOnly` base.
+    ///
+    /// Configure the same height on all validators before any validator enters it.
+    /// Keep the agreed height after activation so restarts use the correct mode for WAL replay.
     #[serde(
         default,
         deserialize_with = "deserialize_activation_height",
@@ -706,6 +709,7 @@ where
     D: serde::Deserializer<'de>,
 {
     // Match the source type before config can coerce booleans or floats into a height.
+    // Environment overrides arrive as strings and use the standard decimal u64 syntax.
     #[derive(Deserialize)]
     #[serde(untagged, expecting = "an unsigned integer activation height")]
     enum ActivationHeight {
@@ -958,6 +962,8 @@ mod tests {
         for (height, expected) in [
             (config::Value::from(2_u64), Some(2)),
             (config::Value::from("130001"), Some(130001)),
+            (config::Value::from("+3"), Some(3)),
+            (config::Value::from("003"), Some(3)),
             (config::Value::from(true), None),
             (config::Value::from(2.5), None),
             (config::Value::from("yes"), None),
