@@ -1,6 +1,6 @@
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use arc_malachitebft_app_channel::app::config::NodeConfig;
@@ -323,15 +323,25 @@ async fn run_fault_scenario(fault: Fault) {
     run_fault_scenario_with_quorum(fault, true, None).await;
 }
 
+fn init_test_tracing() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // A replay on another test thread can register the diagnostic callsite first.
+        // Keep it enabled in the global subscriber as well as in the scoped capture.
+        tracing_subscriber::fmt()
+            .with_env_filter("arc_malachitebft=trace,malachitebft::proposal_mode=error")
+            .with_test_writer()
+            .try_init()
+            .expect("install WAL test tracing subscriber");
+    });
+}
+
 async fn run_fault_scenario_with_quorum(
     fault: Fault,
     single_validator_quorum: bool,
     expected_appends: Option<usize>,
 ) {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("arc_malachitebft=trace")
-        .with_test_writer()
-        .try_init();
+    init_test_tracing();
     let moniker = format!("wal-safety-{fault:?}").to_lowercase();
     let [(validator, private_key), (other_validator, _)] = make_validators([1, 1]);
     let mut validator_entries = vec![validator.clone()];
@@ -1063,6 +1073,7 @@ impl io::Write for CapturedLog {
 
 #[tokio::test]
 async fn proposal_mode_schedule_changes_report_replay_conflicts() -> eyre::Result<()> {
+    init_test_tracing();
     for (activation, recorded_value, expected_mode) in [
         (Some(2), NilOrVal::Val(ValueId::new(12)), "ProposalAndParts"),
         (None, NilOrVal::Nil, "PartsOnly"),
@@ -1572,6 +1583,7 @@ async fn replay_at(
     height: Height,
     expectation: ReplayExpectation,
 ) -> eyre::Result<(Vec<SignedConsensusMsg<TestContext>>, usize, usize)> {
+    init_test_tracing();
     let (network, _) = Actor::spawn(None, NetworkSink, ()).await?;
     let (tx_network, _rx_network) = mpsc::channel::<NetworkMsg<TestContext>>(1);
     let calls = Arc::new(AtomicUsize::new(0));
