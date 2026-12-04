@@ -19,8 +19,8 @@ use malachitebft_core_consensus::{
     Effect, LivenessMsg, PeerId, Resumable, Resume, SignedConsensusMsg, VoteExtensionError,
 };
 use malachitebft_core_types::{
-    Context, Proposal, Round, Timeout, TimeoutKind, Timeouts, ValidatorProof, ValidatorSet, Value,
-    ValueId, ValueOrigin, ValueResponse as CoreValueResponse, Vote,
+    Context, Height, Proposal, Round, Timeout, TimeoutKind, Timeouts, ValidatorProof, ValidatorSet,
+    Value, ValueId, ValueOrigin, ValuePayload, ValueResponse as CoreValueResponse, Vote,
 };
 use malachitebft_metrics::Metrics;
 use malachitebft_signing::{Signer, Verifier, VerifierExt};
@@ -241,6 +241,9 @@ pub struct State<Ctx: Context> {
     /// The current phase
     phase: Phase,
 
+    /// Whether this process has reported its first height in the scheduled mode.
+    proposal_mode_activated: bool,
+
     /// Local signed messages are indexed before any recovery input drives the state machine.
     replay_index: Option<ReplayIndex<Ctx>>,
 
@@ -395,6 +398,27 @@ where
         Ok(())
     }
 
+    fn value_payload_at(&self, height: Ctx::Height) -> ValuePayload {
+        match self.consensus_config.proposal_and_parts_height {
+            Some(activation_height) if height.as_u64() >= activation_height => {
+                ValuePayload::ProposalAndParts
+            }
+            _ => self.params.value_payload,
+        }
+    }
+
+    fn report_wal_signing_conflict(&self, height: Ctx::Height, error: io::Error) -> String {
+        error!(
+            target: "malachitebft::proposal_mode",
+            %height,
+            value_payload = ?self.value_payload_at(height),
+            proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
+            %error,
+            "WAL signing conflict. A changed proposal mode or activation height is one possible cause"
+        );
+        error.to_string()
+    }
+
     async fn handle_msg(
         &self,
         myself: ActorRef<Msg<Ctx>>,
@@ -469,11 +493,10 @@ where
                         }
                     }
                 };
-                state
-                    .consensus
-                    .as_mut()
-                    .expect("Consensus was initialized")
-                    .set_signing_enabled(signing_enabled);
+                let consensus = state.consensus.as_mut().expect("Consensus was initialized");
+                let value_payload = self.value_payload_at(height);
+                consensus.params.value_payload = value_payload;
+                consensus.set_signing_enabled(signing_enabled);
 
                 // Update the timeouts
                 state.timeouts = params.timeouts;
@@ -529,6 +552,20 @@ where
                         |e| format!("WAL replay at height {height} failed: {e}"),
                     )
                     .await;
+                }
+
+                if self.consensus_config.proposal_and_parts_height.is_some()
+                    && value_payload == ValuePayload::ProposalAndParts
+                    && !state.proposal_mode_activated
+                {
+                    info!(
+                        target: "malachitebft::proposal_mode",
+                        %height,
+                        ?value_payload,
+                        proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
+                        "proposal_mode_activated"
+                    );
+                    state.proposal_mode_activated = true;
                 }
 
                 // Set the phase to `Running` now that we have replayed the WAL
@@ -618,8 +655,14 @@ where
                             Event::Received(SignedConsensusMsg::Proposal(proposal.clone()))
                         });
 
-                        if self.params.value_payload.parts_only() {
-                            error!(%from, "Properly configured peer should never send proposal messages in BlockPart mode");
+                        let height = proposal.height();
+                        if self.value_payload_at(height).parts_only() {
+                            warn!(
+                                %from,
+                                %height,
+                                proposal_and_parts_height = ?self.consensus_config.proposal_and_parts_height,
+                                "Ignoring explicit proposal at a PartsOnly height"
+                            );
                             return Ok(());
                         }
 
@@ -780,15 +823,17 @@ where
             }
 
             Msg::DecisionCommitted(height) => {
-                // The application has confirmed that the decision has been committed.
-                // Notify the sync actor so it can advertise this height to peers.
-                self.sync.send(SyncMsg::Decided(height));
-
-                debug_assert_eq!(
-                    height,
-                    state.height(),
-                    "DecisionCommitted height must match current state height"
+                let current_height = state.height();
+                debug_assert!(
+                    height <= current_height,
+                    "DecisionCommitted height {height} exceeds current height {current_height}"
                 );
+
+                // The app's commit acknowledgement can arrive after it starts the next height.
+                // In that case StartedHeight has already informed sync of the committed tip.
+                if height == current_height {
+                    self.sync.send(SyncMsg::Decided(height));
+                }
 
                 Ok(())
             }
@@ -1198,7 +1243,7 @@ where
                     let recorded = hang_on_safety_failure(
                         &self.node,
                         async { index.proposal(&proposal) },
-                        |error| error.to_string(),
+                        |error| self.report_wal_signing_conflict(proposal.height(), error),
                     )
                     .await;
                     if let Some(recorded) = recorded {
@@ -1244,7 +1289,7 @@ where
                 if let Some(index) = state.replay_index.as_ref() {
                     let recorded =
                         hang_on_safety_failure(&self.node, async { index.vote(&vote) }, |error| {
-                            error.to_string()
+                            self.report_wal_signing_conflict(vote.height(), error)
                         })
                         .await;
                     if let Some(recorded) = recorded {
@@ -1677,7 +1722,26 @@ where
         myself: ActorRef<Msg<Ctx>>,
         _args: (),
     ) -> Result<State<Ctx>, ActorProcessingErr> {
+        self.consensus_config
+            .validate_proposal_and_parts_height()
+            .map_err(|error| eyre!(error))?;
+        if self.consensus_config.proposal_and_parts_height.is_some()
+            && !self.params.value_payload.parts_only()
+        {
+            return Err(
+                eyre!("proposal_and_parts_height requires a PartsOnly engine base mode").into(),
+            );
+        }
+
         info!("Consensus is starting");
+        if let Some(proposal_and_parts_height) = self.consensus_config.proposal_and_parts_height {
+            info!(
+                target: "malachitebft::proposal_mode",
+                value_payload = ?self.params.value_payload,
+                proposal_and_parts_height,
+                "proposal_mode_configured"
+            );
+        }
 
         self.network
             .cast(NetworkMsg::Subscribe(Box::new(myself.clone())))?;
@@ -1688,6 +1752,7 @@ where
             consensus: None,
             connected_peers: BTreeSet::new(),
             phase: Phase::Unstarted,
+            proposal_mode_activated: false,
             replay_index: None,
             is_validator: false,
             msg_buffer: MessageBuffer::new(MAX_BUFFER_SIZE),

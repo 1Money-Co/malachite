@@ -674,6 +674,17 @@ pub struct ConsensusConfig {
     /// Message types that can carry values
     pub value_payload: ValuePayload,
 
+    /// First consensus height that uses `ProposalAndParts` with a `PartsOnly` base.
+    ///
+    /// Configure the same height on all validators before any validator enters it.
+    /// Keep the agreed height after activation so restarts use the correct mode for WAL replay.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_activation_height",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub proposal_and_parts_height: Option<u64>,
+
     /// Size of the gossip input queue (number of unique heights).
     /// Controls how many unique future heights of gossip messages
     /// (votes, proposals, proposed values) can be buffered.
@@ -693,12 +704,48 @@ pub struct ConsensusConfig {
     pub queue_per_height_capacity: usize,
 }
 
+fn deserialize_activation_height<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Match the source type before config can coerce booleans or floats into a height.
+    // Environment overrides arrive as strings and use the standard decimal u64 syntax.
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "an unsigned integer activation height")]
+    enum ActivationHeight {
+        Integer(u64),
+        String(String),
+    }
+
+    match Option::<ActivationHeight>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(ActivationHeight::Integer(height)) => Ok(Some(height)),
+        Some(ActivationHeight::String(height)) => {
+            height.parse().map(Some).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+impl ConsensusConfig {
+    /// Validate the optional proposal mode activation schedule.
+    pub fn validate_proposal_and_parts_height(&self) -> Result<(), &'static str> {
+        match self.proposal_and_parts_height {
+            Some(0) => Err("proposal_and_parts_height must be positive"),
+            Some(_) if self.value_payload != ValuePayload::PartsOnly => {
+                Err("proposal_and_parts_height requires value_payload = parts-only")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Default for ConsensusConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             p2p: P2pConfig::default(),
             value_payload: ValuePayload::default(),
+            proposal_and_parts_height: None,
             queue_capacity: default_queue_capacity(),
             queue_per_height_capacity: default_queue_per_height_capacity(),
         }
@@ -886,6 +933,58 @@ impl fmt::Display for LogFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_mode_schedule_requires_positive_height_and_parts_only_base() {
+        for value_payload in [
+            ValuePayload::PartsOnly,
+            ValuePayload::ProposalOnly,
+            ValuePayload::ProposalAndParts,
+        ] {
+            for height in [None, Some(0), Some(2)] {
+                let config = ConsensusConfig {
+                    value_payload,
+                    proposal_and_parts_height: height,
+                    ..ConsensusConfig::default()
+                };
+                assert_eq!(
+                    config.validate_proposal_and_parts_height().is_ok(),
+                    height.is_none()
+                        || (height == Some(2) && value_payload == ValuePayload::PartsOnly),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proposal_mode_schedule_rejects_non_integer_values() {
+        let config = ConsensusConfig::default();
+        for (height, expected) in [
+            (config::Value::from(2_u64), Some(2)),
+            (config::Value::from("130001"), Some(130001)),
+            (config::Value::from("+3"), Some(3)),
+            (config::Value::from("003"), Some(3)),
+            (config::Value::from(true), None),
+            (config::Value::from(2.5), None),
+            (config::Value::from("yes"), None),
+            (config::Value::from("-2"), None),
+        ] {
+            let encoded = toml::to_string(&config).unwrap();
+            let result = config::Config::builder()
+                .add_source(config::File::from_str(&encoded, config::FileFormat::Toml))
+                .set_override("proposal_and_parts_height", height)
+                .unwrap()
+                .build()
+                .unwrap()
+                .try_deserialize::<ConsensusConfig>();
+            match expected {
+                Some(expected) => {
+                    assert_eq!(result.unwrap().proposal_and_parts_height, Some(expected))
+                }
+                None => assert!(result.is_err()),
+            }
+        }
+    }
 
     #[test]
     fn legacy_wal_replay_delay_is_ignored() {
