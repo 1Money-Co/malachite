@@ -13,7 +13,7 @@ Starting fork `924ddf6503527c8831abe3bd78de361a027bd396`. Exact Circle base
 | Worker liveness and shutdown | `78c617c8`, `8f076d0e`, `9828de16` | Keep worker probe, join and producer-before-WAL shutdown. Preserve upstream safety-halt watch and worker panic handling. |
 | Transactional builder startup | `9828de16`, `924ddf65` | Register children after successful spawn. Stop owned actors on failure; exercise a caller-owned WAL during network startup failure. |
 | Local sync retry identity | `58214581`, `b343220f` | Use v0.9 outcomes. Scope the backoff timer and release to the originating request, with a stale replacement regression. |
-| Buffered ranges, eager restart and early status | `58214581`, `59b889ba`, `6a9ce592`, `b343220f` | Use upstream periodic cached-peer requests, uncovered ranges and bounded queues. Replay the latest peer status to late subscribers and announce on connection or Sync subscription. |
+| Buffered ranges, eager restart and early status | `58214581`, `59b889b`, `6a9ce592`, `b343220f` | Use upstream periodic cached-peer requests, uncovered ranges and bounded queues. Replay the latest peer status to late subscribers and announce on connection or Sync subscription. |
 | Cross-round validity and validator proof reconnect | `4fd31aa3`, `23adbd9c` | Use upstream cross-round promotion in the proposal keeper and validator proof reconnect handling. Focused forwarding and reconnect suites pass. |
 | Proposal mode transition | `924ddf65` | Keep scheduled activation on the preparation release. Fence nonempty or interrupted pre-activation WALs under the file lock before recovery edits. |
 
