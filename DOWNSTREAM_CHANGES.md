@@ -24,10 +24,12 @@ before publication or restream, and the requirement for an existing authenticate
 The connector keeps the caller informed when an application reply closes. An isolated Emerald rehearsal
 recovered certified blocks from v0.7 peers and left all three WAL files unchanged when refusing a
 pre-activation home. The eager restart scenario stalled when a disconnected validator retained a newer WAL
-and missed status from its waiting peers. Both restart orderings passed after restoring status replay.
+and missed status from its waiting peers. Both restart orderings passed after restoring status replay. The
+final pin passed 1,167 workspace tests with zero retries and 49 WAL tests with compression forced. Clippy,
+`cargo lint` and nightly formatting also passed.
 
-Phase 4 tracks upstream contributions and fork retirement. This section records the v0.9 reconciliation; the
-historical v0.7 tables below preserve the original decisions and evidence.
+[Phase 4](https://github.com/1Money-Co/om-emerald/issues/160) tracks upstream contributions and conditional fork
+retirement. The historical v0.7 tables below preserve the original decisions and evidence.
 
 ## v0.7.0 integration checkpoint
 
@@ -78,9 +80,10 @@ The safety-hang change is runtime-only. It must not change persisted WAL or data
 validator identity, genesis, or configuration, and it requires no data migration. Operator recovery must never
 delete, truncate, replace, or restore a stale WAL.
 
-### Phase-3 upstream and retirement inventory
+### Historical v0.8.2 proposal for Phase 3
 
-Phase 3 rebases this fork onto Circle v0.8.2 without adopting a persisted-data migration implicitly. Generic fixes
+The original plan targeted Circle v0.8.2 while preserving persisted data. The v0.9.0 reconciliation above
+supersedes this inventory. Generic fixes
 that Circle v0.8.2 does not contain will be proposed upstream. The forked implementation remains authoritative until
 a tagged Circle release contains each accepted fix and Emerald passes the same focused and rolling-upgrade gates on
 that release.
