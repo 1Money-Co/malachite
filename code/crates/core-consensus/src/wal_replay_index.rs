@@ -1,4 +1,4 @@
-//! Cross-checking re-derived consensus messages against the write-ahead log (WAL).
+//! Cross-checking consensus signing choices against the write-ahead log (WAL).
 //!
 //! Replaying the WAL re-derives every vote and proposal this node cast before the crash. For each
 //! re-derivation, we use [`ReplayIndex`] to look up messages this node sent. If the recorded and
@@ -61,8 +61,7 @@ where
     derived_bare != recorded_bare
 }
 
-/// The messages this node singed, sent, and recorded in the write-ahead log for the height being replayed.
-/// The struct is empty outside of replay.
+/// This node’s own signed messages for the active height, including those recovered from the WAL.
 #[derive_where(Clone, Debug, Default)]
 pub struct ReplayIndex<Ctx>
 where

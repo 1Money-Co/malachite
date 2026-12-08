@@ -627,7 +627,7 @@ fn vote_beyond_future_round_lookahead_is_accepted_while_replaying_wal() {
     );
 
     // Once replay completes the bound applies again to the same round.
-    state.reset_entries_index();
+    state.finish_wal_replay();
     counters.reset();
 
     let vote = signed_prevote_from(&ctx, height, beyond_ceiling, validators[2].address);
@@ -700,7 +700,7 @@ fn proposal_beyond_future_round_lookahead_is_accepted_while_replaying_wal() {
     );
 
     // Once replay completes the bound applies again to the same round.
-    state.reset_entries_index();
+    state.finish_wal_replay();
     counters.reset();
 
     let later_round = Round::new(MAX_FUTURE_ROUND_LOOKAHEAD + 2);

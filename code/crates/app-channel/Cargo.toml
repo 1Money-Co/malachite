@@ -38,6 +38,7 @@ workspace = true
 
 [dev-dependencies]
 libp2p-identity.workspace = true
+malachitebft-network.workspace = true
 tempfile.workspace = true
 malachitebft-test = { package = "arc-malachitebft-test", path = "../test" }
 rand.workspace = true

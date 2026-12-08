@@ -161,3 +161,37 @@ async fn phase3_wal_ahead_preserves_signing_history() {
     wal.stop_and_wait(None, None).await.unwrap();
     node.stop(None);
 }
+
+#[tokio::test]
+async fn height_zero_requires_confirmation_before_append_and_replays_on_restart() {
+    let node = spawn_node().await;
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("wal");
+    let height = Height::new(0);
+    let input = prevote(height, 100);
+
+    let wal = open_wal(node.clone(), path.clone()).await;
+    let result = ractor::call!(wal, WalMsg::Append, height, input.clone()).unwrap();
+    assert!(result.is_err(), "an unconfirmed height must refuse appends");
+    assert!(ractor::call!(wal, WalMsg::StartedHeight, height)
+        .unwrap()
+        .unwrap()
+        .is_empty());
+    ractor::call!(wal, WalMsg::Append, height, input.clone())
+        .unwrap()
+        .unwrap();
+    ractor::call!(wal, WalMsg::Flush).unwrap().unwrap();
+    wal.stop_and_wait(None, None).await.unwrap();
+
+    let wal = open_wal(node.clone(), path).await;
+    let entries = ractor::call!(wal, WalMsg::StartedHeight, height)
+        .unwrap()
+        .unwrap();
+    let inputs = entries
+        .into_iter()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(inputs, vec![input]);
+    wal.stop_and_wait(None, None).await.unwrap();
+    node.stop(None);
+}

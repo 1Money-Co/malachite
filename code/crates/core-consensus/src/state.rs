@@ -65,12 +65,11 @@ where
     /// Start time of the current height
     pub height_start_time: Option<Instant>,
 
-    /// Index of the messages in the write-ahead log for this height. Empty once replay ends.
+    /// This validator’s recorded and newly signed messages for the current height.
     pub replay_index: ReplayIndex<Ctx>,
 
     /// Whether the inputs currently being fed to consensus come from the write-ahead log
-    /// rather than from the network. Tracks the same window as `replay_index`, which is
-    /// also empty for a log holding none of our own messages.
+    /// rather than from the network. The signing index survives the end of replay.
     ///
     /// Admission bounds that exist to cap the work an untrusted peer can induce do not
     /// apply to replayed inputs: every one of them was already admitted, verified and
@@ -139,7 +138,7 @@ where
     /// Index the messages we recorded in the write-ahead log, ahead of replaying it.
     ///
     /// Also marks the replay as under way, so that [`Self::is_replaying_wal`] holds for
-    /// every entry fed in until [`Self::reset_entries_index`] ends it.
+    /// every entry fed in until [`Self::finish_wal_replay`] ends it.
     pub fn index_wal_entries<'a, I>(&mut self, entries: I) -> Result<(), Error<Ctx>>
     where
         I: IntoIterator<Item = &'a Input<Ctx>>,
@@ -154,10 +153,16 @@ where
         Ok(())
     }
 
-    /// Drop the replay index once the write-ahead log has been replayed.
-    pub fn reset_entries_index(&mut self) {
-        self.replay_index = ReplayIndex::default();
+    /// Restore live input checks while retaining the current height’s signing history.
+    pub fn finish_wal_replay(&mut self) {
         self.replaying_wal = false;
+    }
+
+    #[deprecated(
+        note = "Use finish_wal_replay; signing records must survive until the next height"
+    )]
+    pub fn reset_entries_index(&mut self) {
+        self.finish_wal_replay();
     }
 
     pub fn height(&self) -> Ctx::Height {
@@ -499,6 +504,10 @@ where
             );
         }
 
+        // If a recovery index was installed before this call, it belongs to the new height.
+        if height != previous_height && !self.replaying_wal {
+            self.replay_index = ReplayIndex::default();
+        }
         self.full_proposal_keeper.clear();
         self.last_signed_prevote = None;
         self.last_signed_precommit = None;

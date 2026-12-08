@@ -409,7 +409,7 @@ where
         input: ConsensusInput<Ctx>,
         sync_request_id: Option<OutboundRequestId>,
     ) -> Result<(), ConsensusError<Ctx>> {
-        malachitebft_core_consensus::process!(
+        let result = malachitebft_core_consensus::process!(
             input: input,
             state: state.consensus.as_mut().expect("Consensus not started"),
             metrics: &self.metrics,
@@ -424,7 +424,18 @@ where
 
                 self.handle_effect(myself, handler_state, effect).await
             }
-        )
+        );
+        match result {
+            Err(error @ ConsensusError::ReplayDivergence(..))
+                if state.phase != Phase::Recovering =>
+            {
+                hang_on_safety_failure(&self.node, async { Err(error) }, |e| {
+                    format!("Consensus signing choice conflicts with the WAL: {e}")
+                })
+                .await
+            }
+            result => result,
+        }
     }
 
     #[async_recursion]
@@ -579,12 +590,25 @@ where
                 )
                 .await?;
 
-                if state.phase == Phase::Recovering {
+                let recovering = state.phase == Phase::Recovering;
+                if recovering {
                     self.wal_replay(&myself, state, height, wal_entries).await;
                 }
 
-                // Set the phase to `Running` now that we have replayed the WAL
                 state.set_phase(Phase::Running);
+                if recovering {
+                    let pending = state
+                        .consensus
+                        .as_mut()
+                        .expect("Consensus was initialized")
+                        .take_pending_inputs(&self.metrics);
+                    for input in pending {
+                        stop_on_failure(self.process_input(&myself, state, input), |e| {
+                            format!("processing a pending input at height {height} failed: {e}")
+                        })
+                        .await?;
+                    }
+                }
 
                 // Notify the sync actor that we have started a new height.
                 // NOTE: SyncMsg::Decided is sent separately via Msg::DecisionCommitted,
@@ -982,12 +1006,12 @@ where
             }
         }
 
-        // Past the end of the log: everything from here on is derived for the first time.
+        // Live admission limits apply again. Signing records remain active for this height.
         state
             .consensus
             .as_mut()
             .expect("Consensus not started")
-            .reset_entries_index();
+            .finish_wal_replay();
 
         self.tx_event.send(|| Event::WalReplayDone(state.height()));
     }
@@ -2472,10 +2496,11 @@ mod tests {
         Publish,
     }
 
-    /// Answers every `Flush`, with `flush_error` if set, and accepts every `Append`.
+    /// Returns configured recovery history, answers `Flush` and accepts `Append`.
     struct StubWal {
         observed: mpsc::UnboundedSender<Observed>,
         flush_error: Option<&'static str>,
+        history: Vec<Input<TestContext>>,
     }
 
     #[async_trait]
@@ -2506,10 +2531,10 @@ mod tests {
                     let _ = self.observed.send(Observed::Append(Box::new(entry)));
                     let _ = reply.send(Ok(()));
                 }
-                WalMsg::StartedHeight(..)
-                | WalMsg::Reset(..)
-                | WalMsg::LivenessProbe(..)
-                | WalMsg::Dump => {
+                WalMsg::StartedHeight(_, reply) => {
+                    let _ = reply.send(Ok(self.history.iter().cloned().map(Ok).collect()));
+                }
+                WalMsg::Reset(..) | WalMsg::LivenessProbe(..) | WalMsg::Dump => {
                     unreachable!("only Flush and Append are expected")
                 }
             }
@@ -2626,7 +2651,8 @@ mod tests {
                 NetworkMsg::PublishConsensusMsg(_) | NetworkMsg::PublishLivenessMsg(_) => {
                     let _ = self.observed.send(Observed::Publish);
                 }
-                _ => unreachable!("only publications are expected"),
+                NetworkMsg::UpdateValidatorSet(_) => {}
+                _ => unreachable!("only publications and validator updates are expected"),
             }
             Ok(())
         }
@@ -2715,15 +2741,19 @@ mod tests {
 
     impl Harness {
         async fn new(flush_error: Option<&'static str>) -> (Self, Observations) {
-            Self::build(flush_error, Answer::Sign).await
+            Self::build(flush_error, Answer::Sign, Vec::new()).await
         }
 
         /// A harness whose signer answers every vote and proposal with `answer`.
         async fn with_signer(answer: Answer) -> (Self, Observations) {
-            Self::build(None, answer).await
+            Self::build(None, answer, Vec::new()).await
         }
 
-        async fn build(flush_error: Option<&'static str>, answer: Answer) -> (Self, Observations) {
+        async fn build(
+            flush_error: Option<&'static str>,
+            answer: Answer,
+            history: Vec<Input<TestContext>>,
+        ) -> (Self, Observations) {
             let (observed_tx, observed) = mpsc::unbounded_channel();
             let (safety_tx, safety_failures) = mpsc::unbounded_channel();
 
@@ -2732,6 +2762,7 @@ mod tests {
                 StubWal {
                     observed: observed_tx.clone(),
                     flush_error,
+                    history,
                 },
                 (),
             )
@@ -2798,18 +2829,20 @@ mod tests {
             (harness, observations)
         }
 
-        /// The actor state of a validator in [`four_validators`] that has started height 1 in
-        /// `phase`.
-        async fn started_height(&self, phase: Phase) -> ActorState<TestContext> {
-            let (validator_set, address) = four_validators();
-
-            let mut state = ActorState {
+        fn unstarted_height(
+            &self,
+            height: Height,
+            validator_set: ValidatorSet,
+            address: Address,
+            phase: Phase,
+        ) -> ActorState<TestContext> {
+            ActorState {
                 timers: Timers::new(Box::new(self.myself.clone())),
                 timeouts: LinearTimeouts::default(),
                 consensus: Some(ConsensusState::new(
                     TestContext::new(),
-                    Height::new(1),
-                    validator_set.clone(),
+                    height,
+                    validator_set,
                     ConsensusParams {
                         address,
                         threshold_params: Default::default(),
@@ -2823,14 +2856,16 @@ mod tests {
                 phase,
                 is_validator: true,
                 msg_buffer: MessageBuffer::new(MAX_BUFFER_SIZE),
-            };
+            }
+        }
 
-            let start_height = Input::StartHeight(
-                Height::new(1),
-                validator_set,
-                None,
-                VoteExtensionPolicy::Disabled,
-            );
+        /// The actor state of a validator in [`four_validators`] that has started height 1 in `phase`.
+        async fn started_height(&self, phase: Phase) -> ActorState<TestContext> {
+            let (validator_set, address) = four_validators();
+            let height = Height::new(1);
+            let mut state = self.unstarted_height(height, validator_set.clone(), address, phase);
+            let start_height =
+                Input::StartHeight(height, validator_set, None, VoteExtensionPolicy::Disabled);
             self.consensus
                 .process_input(&self.myself, &mut state, start_height)
                 .await
@@ -3177,6 +3212,105 @@ mod tests {
             matches!(observations.next().await, Observed::Append(entry) if matches!(*entry, Input::Proposal(_)))
         );
         assert_eq!(observations.next().await, Observed::Flush);
+    }
+
+    #[tokio::test]
+    async fn recorded_vote_blocks_a_conflicting_live_signature_across_restarts() {
+        let (validators, address) = four_validators();
+        let [(peer, peer_key), (_, key), ..] = make_validators([1, 1, 1, 1]);
+        let height = Height::new(1);
+        let vote = Vote::new_prevote(
+            height,
+            Round::ZERO,
+            NilOrVal::Val(Value::new(42).id()),
+            address,
+        );
+        let historical = malachitebft_test::Ed25519Signer::new(key)
+            .sign_vote(vote)
+            .await
+            .unwrap()
+            .unwrap();
+        let peer_signer = malachitebft_test::Ed25519Signer::new(peer_key);
+        let buffered = peer_signer
+            .sign_vote(Vote::new_prevote(
+                height,
+                Round::ZERO,
+                NilOrVal::Nil,
+                peer.address,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let future_round = peer_signer
+            .sign_vote(Vote::new_prevote(
+                height,
+                Round::new(10_000),
+                NilOrVal::Nil,
+                peer.address,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+
+        for _ in 0..2 {
+            let (mut harness, mut observations) =
+                Harness::build(None, Answer::Refuse, vec![Input::Vote(historical.clone())]).await;
+            harness.consensus.params.address = address;
+            let mut state = harness.unstarted_height(
+                Height::new(0),
+                validators.clone(),
+                address,
+                Phase::Running,
+            );
+            let consensus = state.consensus.as_mut().unwrap();
+            let metrics = &harness.consensus.metrics;
+            consensus.buffer_input(height, Input::Vote(buffered.clone()), metrics);
+            consensus.buffer_input(height, Input::Vote(future_round.clone()), metrics);
+            harness
+                .consensus
+                .handle_msg(
+                    harness.myself.clone(),
+                    &mut state,
+                    Msg::StartHeight(
+                        height,
+                        malachitebft_core_types::HeightParams::new(
+                            validators.clone(),
+                            LinearTimeouts::default(),
+                            None,
+                        ),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                observations.next().await,
+                Observed::Append(Box::new(Input::Vote(buffered.clone())))
+            );
+            assert!(
+                observations.nothing_more(),
+                "only the admissible buffered vote reached the WAL"
+            );
+
+            let reason = tokio::time::timeout(PATIENCE, async {
+                tokio::select! {
+                    result = harness.consensus.process_input(&harness.myself, &mut state, propose_timeout()) => {
+                        panic!("a conflicting signing choice must signal the safety hang, got {result:?}");
+                    }
+                    reason = observations.safety_failures.recv() => reason.unwrap(),
+                }
+            }).await.unwrap();
+
+            assert!(reason.contains("conflicts with the WAL"), "{reason}");
+            assert_eq!(observations.signer_requests(), 0);
+            assert_eq!(
+                observations.next().await,
+                Observed::Append(Box::new(propose_timeout()))
+            );
+            assert!(
+                observations.nothing_more(),
+                "no vote reached the WAL or the network"
+            );
+        }
     }
 
     /// Only a signer error is survivable: any other error from a replayed entry still hangs.

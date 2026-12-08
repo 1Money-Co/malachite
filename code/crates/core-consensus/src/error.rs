@@ -51,8 +51,8 @@ where
     #[error("Write-ahead log is corrupted: {0}")]
     WalCorrupted(Arc<io::Error>),
 
-    /// Replaying the write-ahead log re-derived a message that disagrees with the one recorded
-    /// for the same kind, height and round.
-    #[error("Write-ahead log replay re-derived a {0} at height {1}, round {2} that does not match the recorded one")]
+    /// Consensus derived a message that conflicts with a recorded signing choice for the same
+    /// kind, height and round.
+    #[error("Signing choice for {0} at height {1}, round {2} conflicts with the recorded one")]
     ReplayDivergence(RecordKind, Ctx::Height, Round),
 }

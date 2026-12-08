@@ -12,7 +12,7 @@ use crate::ext::{read_u32, read_u64, read_u8, write_u32, write_u64, write_u8};
 use crate::{Storage, Version};
 
 mod recovery;
-pub use recovery::RecoveryLog;
+pub use recovery::{PendingResetAhead, RecoveryLog};
 
 /// The maximum size of a single log entry in bytes. (1 GiB)
 const MAX_ENTRY_SIZE: usize = 1024 * 1024 * 1024;

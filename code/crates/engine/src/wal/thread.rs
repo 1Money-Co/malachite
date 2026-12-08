@@ -106,7 +106,13 @@ where
                 Ok(false) if sequence == log.sequence() => fetch_entries(log, codec),
                 Ok(false) if sequence < log.sequence() => Err(WalAhead(log.sequence()).into()),
                 Ok(false) => log.reset(sequence).map(|_| Vec::new()).map_err(Into::into),
-                Err(error) => Err(error.into()),
+                Err(error) => match error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<wal::log::PendingResetAhead>())
+                {
+                    Some(ahead) => Err(WalAhead(ahead.0).into()),
+                    None => Err(error.into()),
+                },
             };
             if reply.send(result).is_err() {
                 error!("Failed to send WAL StartedHeight reply");

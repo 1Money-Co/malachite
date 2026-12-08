@@ -211,7 +211,7 @@ fn replay(
     for input in wal {
         feed(state, metrics, recorder, input.clone());
     }
-    state.reset_entries_index();
+    state.finish_wal_replay();
 }
 
 #[test]

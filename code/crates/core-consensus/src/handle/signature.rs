@@ -19,23 +19,62 @@ where
     Ok(valid)
 }
 
-/// Sign a vote, or learn that the signer did not.
-///
-/// `Ok(None)` means the signer refused, or could not answer. The caller must not fail: it casts
-/// no vote for now, and the rebroadcast timeout asks the signer again.
+/// Reuse a matching recorded vote, reject a conflict, or ask the signer for a new vote.
+/// `Ok(None)` means the signer declined or could not answer.
 pub async fn sign_vote<Ctx>(
     co: &Co<Ctx>,
+    state: &mut State<Ctx>,
     vote: Ctx::Vote,
 ) -> Result<Option<SignedVote<Ctx>>, Error<Ctx>>
 where
     Ctx: Context,
 {
+    if let Some(recorded) = checked_recorded_vote(state, &vote)? {
+        return Ok(Some(recorded.clone()));
+    }
+
     let signed_vote = perform!(co,
         Effect::SignVote(vote, Default::default()),
         Resume::SignedVote(signed_vote) => signed_vote
     );
-
+    if let Some(signed) = &signed_vote {
+        state.replay_index.insert_vote(signed);
+    }
     Ok(signed_vote)
+}
+
+/// Check the bare vote before deriving an extension or performing any signing effects.
+pub(super) fn checked_recorded_vote<'a, Ctx: Context>(
+    state: &'a State<Ctx>,
+    vote: &Ctx::Vote,
+) -> Result<Option<&'a SignedVote<Ctx>>, Error<Ctx>> {
+    let Some(recorded) = state.replay_index.recorded_vote(vote) else {
+        return Ok(None);
+    };
+
+    let kind = RecordKind::of_vote(vote.vote_type());
+
+    if votes_diverge::<Ctx>(vote, &recorded.message) {
+        error!(
+            %kind,
+            height = %vote.height(),
+            round = %vote.round(),
+            derived = ?vote,
+            recorded = ?recorded.message,
+            "Vote conflicts with the validator’s recorded signing choice"
+        );
+
+        return Err(Error::ReplayDivergence(kind, vote.height(), vote.round()));
+    }
+
+    info!(
+        %kind,
+        height = %vote.height(),
+        round = %vote.round(),
+        "Reusing the vote recorded in the write-ahead log"
+    );
+
+    Ok(Some(recorded))
 }
 
 /// Sign a proposal, or learn that the signer did not.
@@ -80,17 +119,8 @@ where
     Ok(())
 }
 
-/// Sign a vote, unless the write-ahead log already holds the vote we cast for this
-/// `(kind, height, round)` — in which case publish that one instead.
-///
-/// During replay:
-///
-/// - No record: the crash caught us before this vote reached the log. Sign and send.
-/// - Record agrees: reuse the recorded signature.
-/// - Record disagrees: re-derivation wasn't deterministic. Fail, and stop the node.
-///
-/// Outside of replay the index is empty and this is exactly [`sign_vote`].
-/// `Ok(None)` is forwarded from [`sign_vote`]: the signer refused, or could not answer.
+/// Honor a replayed abstention on the initial attempt. A later retry calls [`sign_vote`]
+/// directly so a recovered signer can cast the pending vote under the same signing guard.
 pub async fn sign_or_replay_vote<Ctx>(
     co: &Co<Ctx>,
     state: &mut State<Ctx>,
@@ -99,68 +129,30 @@ pub async fn sign_or_replay_vote<Ctx>(
 where
     Ctx: Context,
 {
-    let Some(recorded) = state.replay_index.recorded_vote(&vote) else {
-        if state.replay_index.abstained_vote(&vote) {
-            debug!(
-                kind = %RecordKind::of_vote(vote.vote_type()),
-                height = %vote.height(),
-                round = %vote.round(),
-                "Replaying an abstention recorded in the write-ahead log"
-            );
-
-            return Ok(None);
-        }
-
-        let (height, round) = (vote.height(), vote.round());
-        let kind = RecordKind::of_vote(vote.vote_type());
-        let signed_vote = sign_vote(co, vote).await?;
-
-        if signed_vote.is_none() {
-            // This is a _live_ abstention: the signer refused, or could not answer.
-            record_abstention(co, height, kind, round).await?;
-            if state.is_replaying_wal() {
-                state.replay_index.insert_abstention(kind, round);
-            }
-        } else if let Some(signed) = &signed_vote {
-            if state.is_replaying_wal() {
-                state.replay_index.insert_vote(signed);
-            }
-        }
-
-        return Ok(signed_vote);
-    };
-
-    let kind = RecordKind::of_vote(vote.vote_type());
-
-    if votes_diverge::<Ctx>(&vote, &recorded.message) {
-        error!(
-            %kind,
-            height = %vote.height(),
-            round = %vote.round(),
-            derived = ?vote,
-            recorded = ?recorded.message,
-            "Re-derived vote does not match the one recorded in the write-ahead log"
-        );
-
-        return Err(Error::ReplayDivergence(kind, vote.height(), vote.round()));
+    if state.is_replaying_wal()
+        && state.replay_index.recorded_vote(&vote).is_none()
+        && state.replay_index.abstained_vote(&vote)
+    {
+        debug!(height = %vote.height(), round = %vote.round(), "Replaying a recorded vote abstention");
+        return Ok(None);
     }
 
-    info!(
-        %kind,
-        height = %vote.height(),
-        round = %vote.round(),
-        // Extensions are non-deterministic, so they may differ.
-        extension_differs = vote != recorded.message,
-        "Reusing the vote recorded in the write-ahead log"
-    );
-
-    Ok(Some(recorded.clone()))
+    let (height, round) = (vote.height(), vote.round());
+    let kind = RecordKind::of_vote(vote.vote_type());
+    let signed_vote = sign_vote(co, state, vote).await?;
+    if signed_vote.is_none() {
+        record_abstention(co, height, kind, round).await?;
+        if state.is_replaying_wal() {
+            state.replay_index.insert_abstention(kind, round);
+        }
+    }
+    Ok(signed_vote)
 }
 
 /// Sign a proposal, unless the write-ahead log already holds the proposal we made for this
 /// `(height, round)` — in which case publish that one instead.
 ///
-/// The vote counterpart, [`sign_or_replay_vote`], documents the three cases.
+/// Like [`sign_vote`], this guard remains active throughout the height.
 pub async fn sign_or_replay_proposal<Ctx>(
     co: &Co<Ctx>,
     state: &mut State<Ctx>,
@@ -170,7 +162,7 @@ where
     Ctx: Context,
 {
     let Some(recorded) = state.replay_index.recorded_proposal(&proposal) else {
-        if state.replay_index.abstained_proposal(&proposal) {
+        if state.is_replaying_wal() && state.replay_index.abstained_proposal(&proposal) {
             debug!(
                 height = %proposal.height(),
                 round = %proposal.round(),
@@ -192,9 +184,7 @@ where
                     .insert_abstention(RecordKind::Proposal, round);
             }
         } else if let Some(signed) = &signed_proposal {
-            if state.is_replaying_wal() {
-                state.replay_index.insert_proposal(signed);
-            }
+            state.replay_index.insert_proposal(signed);
         }
 
         return Ok(signed_proposal);
@@ -206,7 +196,7 @@ where
             round = %proposal.round(),
             derived = ?proposal,
             recorded = ?recorded.message,
-            "Re-derived proposal does not match the one recorded in the write-ahead log"
+            "Proposal conflicts with the validator’s recorded signing choice"
         );
 
         return Err(Error::ReplayDivergence(

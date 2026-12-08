@@ -67,7 +67,10 @@ where
     )
     .await?;
 
-    replay_pending_msgs(co, state, metrics).await?;
+    // These are live inputs. The engine drains them after replay with admission checks enabled.
+    if !state.is_replaying_wal() {
+        replay_pending_msgs(co, state, metrics).await?;
+    }
 
     Ok(())
 }

@@ -4,7 +4,9 @@ use malachitebft_core_types::{NilOrVal, VoteType};
 
 use crate::handle::decide::decide;
 use crate::handle::on_proposal;
-use crate::handle::signature::{sign_or_replay_proposal, sign_or_replay_vote, sign_vote};
+use crate::handle::signature::{
+    checked_recorded_vote, sign_or_replay_proposal, sign_or_replay_vote, sign_vote,
+};
 use crate::handle::vote::on_vote;
 use crate::params::HIDDEN_LOCK_ROUND;
 use crate::prelude::*;
@@ -352,6 +354,12 @@ where
         }
 
         DriverOutput::Vote(vote) => {
+            let recorded = if state.is_active_validator() {
+                checked_recorded_vote(state, &vote)?.cloned()
+            } else {
+                None
+            };
+
             // Upon locking, in addition to publishing a Precommit message,
             // a validator must request the application to restream the proposal,
             // publish the proposal message, and publish the polka certificate.
@@ -427,39 +435,25 @@ where
                     "Voting",
                 );
 
-                let extended_vote = extend_vote(co, state, vote).await?;
-                let (vote_type, vote_height, vote_round) = (
-                    extended_vote.vote_type(),
-                    extended_vote.height(),
-                    extended_vote.round(),
-                );
-
-                // If the log holds our vote for this step next to the abstention, do not sign it
-                // again: rebroadcast it, and drop any pending earlier step.
-                let recorded = state.replay_index.recorded_vote(&extended_vote).cloned();
-
-                // A refusal is an answer from a healthy signer, not a failure, so it must not
-                // reach the error path.
-                let Some(signed_vote) =
-                    sign_or_replay_vote(co, state, extended_vote.clone()).await?
-                else {
-                    warn!(
-                        vote_type = ?vote_type,
-                        height = %vote_height,
-                        round = %vote_round,
-                        "Abstaining from our vote at this round",
-                    );
-
-                    if let Some(recorded) = recorded {
-                        state.pending_vote = None;
-                        state.set_last_vote(recorded);
-                    } else {
+                let signed_vote = if let Some(recorded) = recorded {
+                    recorded
+                } else {
+                    let extended_vote = extend_vote(co, state, vote).await?;
+                    let Some(signed_vote) =
+                        sign_or_replay_vote(co, state, extended_vote.clone()).await?
+                    else {
+                        warn!(
+                            vote_type = ?extended_vote.vote_type(),
+                            height = %extended_vote.height(),
+                            round = %extended_vote.round(),
+                            "Abstaining from our vote at this round",
+                        );
                         // When more than a third of the voting power abstains, the round cannot
                         // end without our vote, so the rebroadcast timeout asks the signer again.
                         state.pending_vote = Some(extended_vote);
-                    }
-
-                    return Ok(());
+                        return Ok(());
+                    };
+                    signed_vote
                 };
 
                 state.pending_vote = None;
@@ -560,14 +554,10 @@ where
         "Asking the signer again for the vote we abstained from",
     );
 
-    let Some(signed_vote) = sign_vote(co, vote.clone()).await? else {
+    let Some(signed_vote) = sign_vote(co, state, vote.clone()).await? else {
         state.pending_vote = Some(vote);
         return Ok(());
     };
-
-    if state.is_replaying_wal() {
-        state.replay_index.insert_vote(&signed_vote);
-    }
 
     // As for a vote signed at the first attempt, in `process_driver_output`.
     on_vote(co, state, metrics, signed_vote.clone()).await?;

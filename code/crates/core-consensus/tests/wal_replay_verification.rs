@@ -343,20 +343,20 @@ fn replay_with(
     }
 
     if result.is_ok() {
-        state.reset_entries_index();
+        state.finish_wal_replay();
 
-        // The index must not outlive the replay: what it held no longer resolves. Only our own
-        // messages were ever indexed, so only those make this a real check.
+        assert!(!state.is_replaying_wal());
+        // Live inputs use the same local signing records until the next height.
         for input in wal {
             match input {
                 Input::Vote(vote) if *vote.validator_address() == my_addr => {
-                    assert!(state.replay_index.recorded_vote(&vote.message).is_none())
+                    assert!(state.replay_index.recorded_vote(&vote.message).is_some())
                 }
                 Input::Proposal(proposal) if *proposal.validator_address() == my_addr => {
                     assert!(state
                         .replay_index
                         .recorded_proposal(&proposal.message)
-                        .is_none())
+                        .is_some())
                 }
                 _ => (),
             }
@@ -746,6 +746,70 @@ fn diverging_vote_fails_the_replay_and_publishes_nothing() {
 }
 
 #[test]
+fn recorded_vote_blocks_a_conflicting_live_signature_after_replay() {
+    let validators = four_validators();
+    let address = validators[1].address;
+    let metrics = Metrics::new();
+    let mut state = make_state(&validators, address);
+    let harness = Harness::new(replay_signature()).refusing();
+    let recorded = Input::Vote(prevote(0, NilOrVal::Val(ValueId::new(42)), address));
+    state.index_wal_entries([&recorded]).unwrap();
+    start_height(
+        &mut state,
+        &metrics,
+        &validators,
+        VoteExtensionPolicy::Disabled,
+    );
+    expect_ok(
+        "replay recorded vote",
+        process!(
+            input: recorded,
+            state: &mut state,
+            metrics: &metrics,
+            with: effect => harness.handle(effect)
+        ),
+    );
+    state.finish_wal_replay();
+
+    let result = process!(
+        input: Input::TimeoutElapsed(Timeout::propose(Round::ZERO)),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => harness.handle(effect)
+    );
+    assert_eq!(
+        harness.signed_votes.get(),
+        0,
+        "recorded choice must block signer invocation"
+    );
+    assert!(
+        matches!(result, Err(Error::ReplayDivergence(RecordKind::Prevote, height, Round::ZERO))
+        if height == Height::new(HEIGHT))
+    );
+}
+
+#[test]
+fn live_inputs_stay_queued_until_wal_replay_finishes() {
+    let validators = four_validators();
+    let address = validators[1].address;
+    let metrics = Metrics::new();
+    let mut state = make_state(&validators, address);
+    let peer = validators[0].address;
+    let queued = Input::Vote(prevote(0, NilOrVal::Nil, peer));
+    state.buffer_input(Height::new(HEIGHT), queued.clone(), &metrics);
+    state.index_wal_entries([]).unwrap();
+
+    start_height(
+        &mut state,
+        &metrics,
+        &validators,
+        VoteExtensionPolicy::Disabled,
+    );
+
+    assert_eq!(state.take_pending_inputs(&metrics), vec![queued]);
+}
+
+#[test]
 fn replayed_proposal_is_republished_from_the_record_without_signing() {
     let validators = four_validators();
     // Round-1 proposer is validators[1]; it re-proposes its round-0 valid value.
@@ -852,7 +916,18 @@ fn diverging_precommit_fails_the_replay_and_publishes_nothing() {
         .expect("the live run precommits the value it prevoted for");
     *recorded = Input::Vote(precommit(0, NilOrVal::Val(ValueId::new(0xdead)), my_addr));
 
-    let (harness, result) = replay(&validators, my_addr, &wal);
+    let (harness, result) = replay_with(
+        &validators,
+        my_addr,
+        &wal,
+        VoteExtensionPolicy::Required,
+        Harness::new(replay_signature()).with_extension(b"test extension"),
+    );
+    assert_eq!(
+        harness.extended_votes.get(),
+        0,
+        "a conflicting precommit must not request an extension"
+    );
 
     match result {
         Err(Error::ReplayDivergence(kind, height, round)) => {
@@ -915,7 +990,7 @@ fn proposal_at_the_frontier_is_signed_and_published() {
 }
 
 #[test]
-fn vote_whose_extension_alone_differs_is_republished_from_the_record() {
+fn required_vote_extension_is_reused_with_the_recorded_precommit() {
     let validators = four_validators();
     let my_addr = validators[1].address;
     let value = Value::new(0x9e57);
@@ -957,15 +1032,15 @@ fn vote_whose_extension_alone_differs_is_republished_from_the_record() {
     );
     expect_ok("replay", result);
 
-    assert!(
-        harness.extended_votes.get() > 0,
-        "the replay must have re-derived the precommit and asked the application for a fresh \
-         extension, otherwise this test proves nothing"
+    assert_eq!(
+        harness.extended_votes.get(),
+        0,
+        "reuse the original signed extension"
     );
     assert_eq!(
         harness.signed_votes.get(),
         0,
-        "an extension-only difference must not send the vote back to the signer"
+        "a recorded precommit must not go back to the signer"
     );
 
     let ours: Vec<_> = harness

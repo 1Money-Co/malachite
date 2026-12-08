@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 use malachitebft_core_consensus::Input;
-use malachitebft_core_types::{Context, Height};
+use malachitebft_core_types::Context;
 use malachitebft_metrics::SharedRegistry;
 use malachitebft_wal as wal;
 
@@ -84,7 +84,11 @@ pub(crate) struct WalAhead(pub u64);
 
 impl std::fmt::Display for WalAhead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "WAL already contains signing state at height {}", self.0)
+        write!(
+            f,
+            "WAL requires the application to reach height {} before signing can resume",
+            self.0
+        )
     }
 }
 
@@ -107,7 +111,7 @@ pub struct Args<Codec> {
 }
 
 pub struct State<Ctx: Context> {
-    height: Ctx::Height,
+    height: Option<Ctx::Height>,
     wal_sender: mpsc::Sender<self::thread::WalMsg<Ctx>>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -125,7 +129,7 @@ where
     ) -> Result<(), ActorProcessingErr> {
         match msg {
             Msg::StartedHeight(height, reply_to) => {
-                if state.height == height {
+                if state.height == Some(height) {
                     debug!(%height, "WAL already at height, returning empty entries");
                     reply_to
                         .send(Ok(Vec::new()))
@@ -141,15 +145,15 @@ where
             }
 
             Msg::Append(height, entry, reply_to) => {
-                if height != state.height {
+                if state.height != Some(height) {
                     warn!(
-                        wal.height = %state.height, entry.height = %height,
+                        wal.height = ?state.height, entry.height = %height,
                         "Refusing append at mismatched height: {entry:?}"
                     );
 
                     reply_to
                         .send(Err(eyre!(
-                            "refused append at height {height}: WAL is at height {}",
+                            "refused append at height {height}: confirmed WAL height is {:?}",
                             state.height
                         )))
                         .map_err(|e| eyre!("Failed to send reply: {e}"))?;
@@ -195,7 +199,7 @@ where
 
         let result = rx.await?;
         if result.is_ok() {
-            state.height = height;
+            state.height = Some(height);
         }
 
         reply_to
@@ -220,7 +224,7 @@ where
 
         let to_replay = rx.await?;
         if to_replay.is_ok() {
-            state.height = height;
+            state.height = Some(height);
         }
 
         reply_to
@@ -323,7 +327,7 @@ where
         let handle = self::thread::spawn(self.span.clone(), log, codec, rx, node);
 
         Ok(State {
-            height: Ctx::Height::ZERO,
+            height: None,
             wal_sender: tx,
             thread_handle: Some(handle),
         })
@@ -333,7 +337,7 @@ where
         name = "wal",
         parent = &self.span,
         skip_all,
-        fields(height = %span_height(state.height, &msg)),
+        fields(height = ?span_height(state.height, &msg)),
     )]
     async fn handle(
         &self,
@@ -352,7 +356,7 @@ where
         name = "wal.post_stop",
         parent = &self.span,
         skip_all,
-        fields(height = %state.height),
+        fields(height = ?state.height),
     )]
     async fn post_stop(
         &self,
@@ -374,9 +378,9 @@ where
 
 /// Use the height we are about to start instead of the current height
 /// for the tracing span of the WAL actor when starting a new height.
-fn span_height<Ctx: Context>(height: Ctx::Height, msg: &Msg<Ctx>) -> Ctx::Height {
+fn span_height<Ctx: Context>(height: Option<Ctx::Height>, msg: &Msg<Ctx>) -> Option<Ctx::Height> {
     if let Msg::StartedHeight(h, _) = msg {
-        *h
+        Some(*h)
     } else {
         height
     }
