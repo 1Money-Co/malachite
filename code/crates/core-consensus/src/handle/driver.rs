@@ -565,6 +565,10 @@ where
         return Ok(());
     };
 
+    if state.is_replaying_wal() {
+        state.replay_index.insert_vote(&signed_vote);
+    }
+
     // As for a vote signed at the first attempt, in `process_driver_output`.
     on_vote(co, state, metrics, signed_vote.clone()).await?;
 

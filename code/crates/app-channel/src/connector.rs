@@ -236,14 +236,7 @@ where
                     })
                     .await?;
 
-                // Do not block processing of other messages while the app commits the decision
-                tokio::spawn(async move {
-                    if let Ok(()) = rx.await {
-                        if let Err(e) = reply_to.send(()) {
-                            error!("Decided: connector failed to send ack: {e}");
-                        }
-                    }
-                });
+                forward_reply("Decided", rx, reply_to);
             }
 
             HostMsg::Finalized {
@@ -263,14 +256,7 @@ where
                     })
                     .await?;
 
-                // Do not block processing of other messages while waiting for the next height
-                tokio::spawn(async move {
-                    if let Ok(params) = rx.await {
-                        if let Err(e) = reply_to.send(params) {
-                            error!("Finalized: connector failed to send StartHeight: {e}");
-                        }
-                    }
-                });
+                forward_reply("Finalized", rx, reply_to);
             }
 
             HostMsg::GetDecidedValues { range, reply_to } => {
@@ -501,6 +487,29 @@ mod tests {
             .send(Height::new(7))
             .unwrap();
         assert_eq!(await_reply(rx).await.unwrap(), Height::new(7));
+    }
+
+    #[tokio::test]
+    async fn phase3_dropped_sync_value_reply_leaves_connector_usable() {
+        let (connector, mut app) = spawn_connector().await;
+        let (reply_to, rx) = oneshot::channel();
+        connector
+            .cast(HostMsg::ProcessSyncedValue {
+                height: Height::new(1),
+                round: Round::ZERO,
+                proposer: Address::new([0; 20]),
+                value_bytes: Default::default(),
+                certificate_value_id: malachitebft_test::ValueId::new(1),
+                reply_to: reply_to.into(),
+            })
+            .unwrap();
+        let AppMsg::ProcessSyncedValue { reply, .. } = next_app_msg(&mut app).await else {
+            panic!("expected ProcessSyncedValue");
+        };
+        drop(reply);
+
+        assert!(await_reply(rx).await.is_err());
+        assert_serves_get_history_min_height(&connector, &mut app).await;
     }
 
     #[tokio::test]

@@ -503,8 +503,6 @@ where
                     ));
                 }
 
-                self.tx_event.send(|| Event::StartedHeight(height));
-
                 // Determine if this node is an active validator for this height.
                 // Mirrors ConsensusState::is_active_validator(): both `enabled` and
                 // validator set membership must hold.
@@ -513,14 +511,6 @@ where
                         .validator_set
                         .get_by_address(&self.params.address)
                         .is_some();
-
-                // Push validator set to network layer
-                if let Err(e) = self
-                    .network
-                    .cast(NetworkMsg::UpdateValidatorSet(params.validator_set.clone()))
-                {
-                    error!(%height, "Error pushing validator set to network layer: {e}");
-                }
 
                 // Preserve newer signing history even while a validator catches up in sync-only mode.
                 let fetched = stop_on_failure(self.wal_fetch(height), |e| {
@@ -551,8 +541,23 @@ where
                 let consensus = state.consensus.as_mut().expect("Consensus was initialized");
                 consensus.params.enabled = signing_enabled;
                 if !wal_entries.is_empty() && state.is_validator {
-                    consensus.index_wal_entries(wal_entries.iter().flatten());
+                    hang_on_safety_failure(
+                        &self.node,
+                        async { consensus.index_wal_entries(wal_entries.iter().flatten()) },
+                        |e| format!("WAL replay contains conflicting signing records: {e}"),
+                    )
+                    .await;
                     state.set_phase(Phase::Recovering);
+                }
+
+                self.tx_event.send(|| Event::StartedHeight(height));
+
+                // Push validator set to network layer
+                if let Err(e) = self
+                    .network
+                    .cast(NetworkMsg::UpdateValidatorSet(params.validator_set.clone()))
+                {
+                    error!(%height, "Error pushing validator set to network layer: {e}");
                 }
 
                 // Update the timeouts
@@ -933,14 +938,6 @@ where
         self.tx_event
             .send(|| Event::WalReplayBegin(height, entries.len()));
 
-        // Index our own recorded messages before feeding anything back in.
-        // This way we don't need any assumption on the position of votes/proposals in the WAL
-        state
-            .consensus
-            .as_mut()
-            .expect("Consensus not started")
-            .index_wal_entries(entries.iter().flatten());
-
         // Replay WAL entries, stopping at the first corrupted entry
         for entry in entries {
             let entry = match entry {
@@ -1163,6 +1160,19 @@ where
         }
     }
 
+    /// Persist newly made signing choices even if the effects were derived from replay.
+    async fn persist_signing_choice(&self, height: Ctx::Height, entry: ConsensusInput<Ctx>) {
+        hang_on_safety_failure(
+            &self.node,
+            async {
+                self.wal_append(height, entry, Phase::Running, true).await?;
+                self.wal_flush(Phase::Running, true).await
+            },
+            |e| format!("persisting new signing choice at height {height} failed: {e}"),
+        )
+        .await;
+    }
+
     async fn handle_effect(
         &self,
         myself: &ActorRef<Msg<Ctx>>,
@@ -1253,6 +1263,18 @@ where
                     }
                 };
 
+                if let Some(signed) = &signed_proposal {
+                    // A valid-round restream can run before the core's ordinary WAL append.
+                    if state.is_validator
+                        && (state.phase == Phase::Recovering || signed.pol_round().is_defined())
+                    {
+                        self.persist_signing_choice(
+                            height,
+                            ConsensusInput::Proposal(signed.clone()),
+                        )
+                        .await;
+                    }
+                }
                 Ok(r.resume_with(signed_proposal))
             }
 
@@ -1288,6 +1310,12 @@ where
                     }
                 };
 
+                if let Some(signed) = &signed_vote {
+                    if state.is_validator && state.phase == Phase::Recovering {
+                        self.persist_signing_choice(height, ConsensusInput::Vote(signed.clone()))
+                            .await;
+                    }
+                }
                 Ok(r.resume_with(signed_vote))
             }
 
@@ -1847,6 +1875,13 @@ where
             }
 
             Effect::WalAppend(height, entry, r) => {
+                if state.phase == Phase::Recovering
+                    && state.is_validator
+                    && matches!(entry, ConsensusInput::Abstained(..))
+                {
+                    self.persist_signing_choice(height, entry).await;
+                    return Ok(r.resume_with(()));
+                }
                 // Persist the signed message or timeout before it is broadcast,
                 // alone or inside a certificate — the primary double-sign vector,
                 // see `WalFailure`.
@@ -2824,11 +2859,19 @@ mod tests {
             entries: Vec<Input<TestContext>>,
         ) -> Replayed {
             let mut state = self.started_height(Phase::Recovering).await;
-            let entries = entries.into_iter().map(Ok).collect();
+            let entries: Vec<_> = entries.into_iter().map(Ok).collect();
 
             tokio::time::timeout(PATIENCE, async {
                 tokio::select! {
-                    () = self.consensus.wal_replay(&self.myself, &mut state, Height::new(1), entries) => {
+                    () = async {
+                        let consensus = state.consensus.as_mut().unwrap();
+                        crate::util::failure::hang_on_safety_failure(
+                            &self.consensus.node,
+                            async { consensus.index_wal_entries(entries.iter().flatten()) },
+                            |e| format!("WAL replay contains conflicting signing records: {e}"),
+                        ).await;
+                        self.consensus.wal_replay(&self.myself, &mut state, Height::new(1), entries).await;
+                    } => {
                         Replayed::Completed
                     }
                     reason = observations.safety_failures.recv() => {
@@ -3039,10 +3082,12 @@ mod tests {
             "the log holds no record of our prevote, so the signer is asked"
         );
         assert_eq!(harness.counted(RefusedMessage::Prevote), (1, 0));
-        assert!(
-            observations.nothing_more(),
-            "nothing is published, and nothing is appended while recovering"
+        assert_eq!(
+            observations.next().await,
+            Observed::Append(Box::new(Input::Abstained(RecordKind::Prevote, Round::ZERO)))
         );
+        assert_eq!(observations.next().await, Observed::Flush);
+        assert!(observations.nothing_more(), "no message was signed");
     }
 
     #[tokio::test]
@@ -3069,7 +3114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_signer_that_answers_during_replay_signs_the_missing_vote() {
+    async fn phase3_replayed_vote_is_durable_before_publication() {
         let (harness, mut observations) = Harness::with_signer(Answer::Sign).await;
 
         let replayed = harness
@@ -3078,7 +3123,60 @@ mod tests {
 
         assert!(matches!(replayed, Replayed::Completed), "{replayed:?}");
         assert_eq!(observations.signer_requests(), 1);
+        assert!(
+            matches!(observations.next().await, Observed::Append(entry) if matches!(*entry, Input::Vote(_)))
+        );
+        assert_eq!(observations.next().await, Observed::Flush);
         assert_eq!(observations.next().await, Observed::Publish);
+    }
+
+    #[tokio::test]
+    async fn phase3_conflicting_local_replay_records_stop_before_publication() {
+        let (harness, mut observations) = Harness::with_signer(Answer::Sign).await;
+        let (_, address) = four_validators();
+        let vote = |value| {
+            Input::Vote(SignedVote::new(
+                Vote::new_prevote(Height::new(1), Round::ZERO, value, address),
+                Signature::test(),
+            ))
+        };
+        let replayed = harness
+            .replay(
+                &mut observations,
+                vec![
+                    propose_timeout(),
+                    vote(NilOrVal::Nil),
+                    vote(NilOrVal::Val(Value::new(42).id())),
+                ],
+            )
+            .await;
+        let Replayed::Hung(reason) = replayed else {
+            panic!("expected conflicting replay to stop");
+        };
+        assert!(reason.contains("conflicting signing records"), "{reason}");
+        assert_eq!(observations.signer_requests(), 0);
+        assert!(observations.nothing_more());
+    }
+
+    #[tokio::test]
+    async fn phase3_valid_round_proposal_is_durable_before_the_signing_effect_returns() {
+        let (harness, mut observations) = Harness::with_signer(Answer::Sign).await;
+        let proposal = Proposal::new(
+            Height::new(1),
+            Round::new(2),
+            Value::new(42),
+            Round::ZERO,
+            four_validators().1,
+        );
+        let resumed = harness
+            .handle_effect(Effect::SignProposal(proposal, Default::default()))
+            .await
+            .unwrap();
+        assert!(matches!(resumed, Resume::SignedProposal(Some(_))));
+        assert!(
+            matches!(observations.next().await, Observed::Append(entry) if matches!(*entry, Input::Proposal(_)))
+        );
+        assert_eq!(observations.next().await, Observed::Flush);
     }
 
     /// Only a signer error is survivable: any other error from a replayed entry still hangs.

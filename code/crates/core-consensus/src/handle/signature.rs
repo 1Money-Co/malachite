@@ -72,8 +72,6 @@ where
 {
     debug!(%kind, %height, %round, "Recording the abstention in the write-ahead log");
 
-    // TODO: a refusal at the replay frontier is not recorded, because the engine
-    // suppresses WAL appends during replay. Nor is any abstention flushed, as no message follows it.
     perform!(
         co,
         Effect::WalAppend(height, Input::Abstained(kind, round), Default::default())
@@ -95,7 +93,7 @@ where
 /// `Ok(None)` is forwarded from [`sign_vote`]: the signer refused, or could not answer.
 pub async fn sign_or_replay_vote<Ctx>(
     co: &Co<Ctx>,
-    state: &State<Ctx>,
+    state: &mut State<Ctx>,
     vote: Ctx::Vote,
 ) -> Result<Option<SignedVote<Ctx>>, Error<Ctx>>
 where
@@ -120,6 +118,13 @@ where
         if signed_vote.is_none() {
             // This is a _live_ abstention: the signer refused, or could not answer.
             record_abstention(co, height, kind, round).await?;
+            if state.is_replaying_wal() {
+                state.replay_index.insert_abstention(kind, round);
+            }
+        } else if let Some(signed) = &signed_vote {
+            if state.is_replaying_wal() {
+                state.replay_index.insert_vote(signed);
+            }
         }
 
         return Ok(signed_vote);
@@ -158,7 +163,7 @@ where
 /// The vote counterpart, [`sign_or_replay_vote`], documents the three cases.
 pub async fn sign_or_replay_proposal<Ctx>(
     co: &Co<Ctx>,
-    state: &State<Ctx>,
+    state: &mut State<Ctx>,
     proposal: Ctx::Proposal,
 ) -> Result<Option<SignedProposal<Ctx>>, Error<Ctx>>
 where
@@ -181,6 +186,15 @@ where
         if signed_proposal.is_none() {
             // This is a _live_ abstention: the signer refused, or could not answer.
             record_abstention(co, height, RecordKind::Proposal, round).await?;
+            if state.is_replaying_wal() {
+                state
+                    .replay_index
+                    .insert_abstention(RecordKind::Proposal, round);
+            }
+        } else if let Some(signed) = &signed_proposal {
+            if state.is_replaying_wal() {
+                state.replay_index.insert_proposal(signed);
+            }
         }
 
         return Ok(signed_proposal);

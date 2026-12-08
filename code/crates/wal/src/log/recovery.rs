@@ -105,8 +105,14 @@ impl RecoveryLog {
         // Acquire the original WAL's lock before inspecting the mutable checkpoint. A second
         // opener must not observe a mixture of pre- and post-flush state.
         let managed = marker.is_some() || companion(path, ".checkpoint").try_exists()?;
-        let mut file = if managed {
-            let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut file = if managed || minimum_replay_height.is_some() {
+            let file = OpenOptions::new().read(true).write(true).open(path).map_err(|error| {
+                if minimum_replay_height.is_some() && error.kind() == io::ErrorKind::NotFound {
+                    invalid("Scheduled migration requires the existing WAL; recover with the v0.7 preparation binary")
+                } else {
+                    error
+                }
+            })?;
             use advisory_lock::{AdvisoryFileLock, FileLockMode};
             AdvisoryFileLock::try_lock(&file, FileLockMode::Exclusive).map_err(|error| {
                 io::Error::other(format!("Failed to acquire WAL lock: {error}"))
@@ -119,6 +125,10 @@ impl RecoveryLog {
         let metadata = read_fixed(&companion(path, ".checkpoint"))?
             .map(Checkpoint::decode)
             .transpose()?;
+        if minimum_replay_height.is_some() && (marker.as_ref() != Some(MAGIC) || metadata.is_none())
+        {
+            return Err(invalid("Scheduled migration requires the existing authenticated WAL and sidecars; recover with the v0.7 preparation binary"));
+        }
         if marker.as_ref() == Some(MAGIC) && metadata.is_none() {
             return Err(invalid("Managed WAL checkpoint is missing"));
         }

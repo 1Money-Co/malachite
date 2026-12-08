@@ -1442,7 +1442,7 @@ fn value_admission_admits_every_value_while_replaying_the_wal() {
     let height = Height::new(1);
     let fresh = Value::new(MAX_PROPOSALS_PER_ROUND as u64 + 1).id();
     let no_entries: [Input<TestContext>; 0] = [];
-    state.index_wal_entries(&no_entries);
+    state.index_wal_entries(&no_entries).unwrap();
     assert!(state.value_admission().admit(height, Round::new(0), &fresh));
 
     state.reset_entries_index();

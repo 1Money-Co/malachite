@@ -400,7 +400,7 @@ fn replay_of_old_wal_with_pol_round_equal_to_round_reuses_the_recorded_prevote()
     ];
 
     drive_with(&mut state, &metrics, vec![start_height(&validators)]);
-    state.index_wal_entries(wal.iter());
+    state.index_wal_entries(wal.iter()).unwrap();
     let cap = drive_with(&mut state, &metrics, wal);
     state.reset_entries_index();
 

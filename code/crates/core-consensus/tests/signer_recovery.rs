@@ -207,7 +207,7 @@ fn replay(
     recorder: &Recorder,
     wal: &[Input<TestContext>],
 ) {
-    state.index_wal_entries(wal);
+    state.index_wal_entries(wal).unwrap();
     for input in wal {
         feed(state, metrics, recorder, input.clone());
     }

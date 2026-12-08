@@ -268,3 +268,21 @@ fn phase3_pre_activation_wal_stays_fenced() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn phase3_scheduled_wal_requires_existing_authenticated_evidence() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("consensus.wal");
+    let floor = std::num::NonZeroU64::new(100);
+    let error = RecoveryLog::open_with_replay_floor(&path, |_| Ok(()), floor).unwrap_err();
+    assert!(error.to_string().contains("existing WAL"));
+    assert_eq!(fs::read_dir(directory.path())?.count(), 0);
+
+    let mut prepared = open(&path)?;
+    prepared.reset(99)?;
+    drop(prepared);
+    let wal = RecoveryLog::open_with_replay_floor(&path, |_| Ok(()), floor)?;
+    assert_eq!(wal.len(), 0);
+    assert_eq!(wal.sequence(), 99);
+    Ok(())
+}

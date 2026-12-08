@@ -606,7 +606,7 @@ fn vote_beyond_future_round_lookahead_is_accepted_while_replaying_wal() {
     let vote = signed_prevote_from(&ctx, height, beyond_ceiling, sender_addr);
     let wal = [Input::Vote(vote.clone())];
 
-    state.index_wal_entries(wal.iter());
+    state.index_wal_entries(wal.iter()).unwrap();
     counters.reset();
 
     run(process!(
@@ -677,7 +677,7 @@ fn proposal_beyond_future_round_lookahead_is_accepted_while_replaying_wal() {
     let proposal = signed_proposal(height, beyond_ceiling, proposer);
     let wal = [Input::Proposal(proposal.clone())];
 
-    state.index_wal_entries(wal.iter());
+    state.index_wal_entries(wal.iter()).unwrap();
     counters.reset();
 
     run(process!(

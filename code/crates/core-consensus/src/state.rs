@@ -7,6 +7,7 @@ use malachitebft_core_driver::Driver;
 use crate::admission::{
     self, PerRoundCapView, ProposedValueStorage, ProposedValueStorageError, ValueAdmission,
 };
+use crate::error::Error;
 use crate::full_proposal::{FullProposal, FullProposalKeeper, StoreProposalResult};
 use crate::input::Input;
 use crate::params::Params;
@@ -139,14 +140,18 @@ where
     ///
     /// Also marks the replay as under way, so that [`Self::is_replaying_wal`] holds for
     /// every entry fed in until [`Self::reset_entries_index`] ends it.
-    pub fn index_wal_entries<'a, I>(&mut self, entries: I)
+    pub fn index_wal_entries<'a, I>(&mut self, entries: I) -> Result<(), Error<Ctx>>
     where
         I: IntoIterator<Item = &'a Input<Ctx>>,
         Ctx: 'a,
     {
         let index = ReplayIndex::from_wal_entries(entries, self.address());
+        if let Some((kind, height, round)) = index.conflict() {
+            return Err(Error::ReplayDivergence(kind, height, round));
+        }
         self.replay_index = index;
         self.replaying_wal = true;
+        Ok(())
     }
 
     /// Drop the replay index once the write-ahead log has been replayed.

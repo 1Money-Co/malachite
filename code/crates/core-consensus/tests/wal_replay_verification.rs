@@ -324,7 +324,9 @@ fn replay_with(
     let mut state = make_state(validators, my_addr);
     start_height(&mut state, &metrics, validators, policy);
 
-    state.index_wal_entries(wal);
+    if let Err(error) = state.index_wal_entries(wal) {
+        return (harness, Err(error));
+    }
 
     let mut result = Ok(());
     for input in wal {
@@ -779,18 +781,10 @@ fn replayed_proposal_is_republished_from_the_record_without_signing() {
 }
 
 #[test]
-fn a_double_signed_log_still_replays_from_the_record_rather_than_signing_again() {
+fn conflicting_local_votes_stop_replay_before_signing_or_publication() {
     let validators = four_validators();
     let my_addr = validators[1].address;
-
-    // A log that already holds two conflicting votes of ours for one key: we double-signed
-    // before the crash. Nothing here can undo that, but replay must not compound it — dropping
-    // both records would send us back to the signer for a *third* message under the same key,
-    // which is the outcome the log exists to prevent.
     let mut wal = capture_nil_prevote(&validators, my_addr);
-    let Some(Input::Vote(recorded)) = wal.last().cloned() else {
-        unreachable!("capture_nil_prevote asserts the shape of the log")
-    };
     wal.push(Input::Vote(prevote(
         0,
         NilOrVal::Val(ValueId::new(0x1234)),
@@ -798,18 +792,12 @@ fn a_double_signed_log_still_replays_from_the_record_rather_than_signing_again()
     )));
 
     let (harness, result) = replay(&validators, my_addr, &wal);
-    expect_ok("replay", result);
-
-    assert_eq!(
-        harness.signed_votes.get(),
-        0,
-        "a conflicting second record must not send replay back to the signer"
+    assert!(
+        matches!(result, Err(Error::ReplayDivergence(RecordKind::Prevote, height, Round::ZERO))
+        if height == Height::new(HEIGHT))
     );
-    assert_eq!(
-        harness.published_votes(),
-        vec![recorded],
-        "the vote recorded first must be the one republished"
-    );
+    assert_eq!(harness.signed_votes.get(), 0);
+    assert!(harness.published_votes().is_empty());
 }
 
 #[test]

@@ -128,7 +128,7 @@ fn replay(
         metrics,
     );
 
-    state.index_wal_entries(wal.iter());
+    state.index_wal_entries(wal.iter()).unwrap();
     drive(&mut state, wal, cap, metrics);
     state.reset_entries_index();
 

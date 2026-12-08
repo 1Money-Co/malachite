@@ -9,7 +9,6 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use derive_where::derive_where;
-use tracing::error;
 
 use malachitebft_core_types::{
     Context, Proposal, Round, SignedProposal, SignedVote, Vote, VoteType,
@@ -62,15 +61,6 @@ where
     derived_bare != recorded_bare
 }
 
-/// Report that the log holds two conflicting messages of ours under one key.
-fn report_double_sign(kind: RecordKind, height: impl fmt::Display, round: Round) {
-    error!(
-        %kind, %height, %round,
-        "Write-ahead log holds two conflicting messages of ours for the same height, round and \
-         kind: this node double-signed. Keeping the one recorded first"
-    );
-}
-
 /// The messages this node singed, sent, and recorded in the write-ahead log for the height being replayed.
 /// The struct is empty outside of replay.
 #[derive_where(Clone, Debug, Default)]
@@ -81,6 +71,7 @@ where
     votes: BTreeMap<(VoteType, Ctx::Height, Round), SignedVote<Ctx>>,
     proposals: BTreeMap<(Ctx::Height, Round), SignedProposal<Ctx>>,
     abstentions: BTreeSet<(RecordKind, Round)>,
+    conflict: Option<(RecordKind, Ctx::Height, Round)>,
 }
 
 impl<Ctx> ReplayIndex<Ctx>
@@ -105,7 +96,7 @@ where
 
                 // No address filter: we only ever record our own abstentions.
                 Input::Abstained(kind, round) => {
-                    index.abstentions.insert((*kind, *round));
+                    index.insert_abstention(*kind, *round);
                 }
 
                 _ => (),
@@ -113,6 +104,14 @@ where
         }
 
         index
+    }
+
+    pub(crate) fn conflict(&self) -> Option<(RecordKind, Ctx::Height, Round)> {
+        self.conflict
+    }
+
+    pub(crate) fn insert_abstention(&mut self, kind: RecordKind, round: Round) {
+        self.abstentions.insert((kind, round));
     }
 
     /// The vote recorded for the same type, height and round as `vote`, if any.
@@ -144,15 +143,15 @@ where
         self.proposals.get(&(proposal.height(), proposal.round()))
     }
 
-    fn insert_vote(&mut self, vote: &SignedVote<Ctx>) {
+    pub(crate) fn insert_vote(&mut self, vote: &SignedVote<Ctx>) {
         let key = (vote.vote_type(), vote.height(), vote.round());
 
         let take_incoming = match self.votes.get(&key) {
             None => true,
 
             Some(existing) if votes_diverge::<Ctx>(&vote.message, &existing.message) => {
-                // Keep the vote we recorded first
-                report_double_sign(RecordKind::of_vote(key.0), key.1, key.2);
+                self.conflict
+                    .get_or_insert((RecordKind::of_vote(key.0), key.1, key.2));
                 false
             }
 
@@ -165,7 +164,7 @@ where
         }
     }
 
-    fn insert_proposal(&mut self, proposal: &SignedProposal<Ctx>) {
+    pub(crate) fn insert_proposal(&mut self, proposal: &SignedProposal<Ctx>) {
         let key = (proposal.height(), proposal.round());
 
         match self.proposals.get(&key) {
@@ -176,7 +175,8 @@ where
             // Keep the proposal recorded first, as for votes.
             Some(existing) => {
                 if proposal.message != existing.message {
-                    report_double_sign(RecordKind::Proposal, key.0, key.1);
+                    self.conflict
+                        .get_or_insert((RecordKind::Proposal, key.0, key.1));
                 }
             }
         }
