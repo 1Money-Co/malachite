@@ -4,6 +4,7 @@
 //! at compile-time which actors have been configured. The `build()` method is
 //! only available when all required actors have been configured.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -25,7 +26,7 @@ use malachitebft_signing::{Signer, Verifier};
 use crate::app::config::NodeConfig;
 use crate::app::metrics::{Metrics, SharedRegistry};
 use crate::app::spawn::{
-    spawn_consensus_actor, spawn_node_actor, spawn_sync_actor, spawn_wal_actor,
+    spawn_consensus_actor, spawn_node_actor, spawn_sync_actor, spawn_wal_actor_with_replay_floor,
 };
 use crate::app::types::codec;
 use crate::app::types::core::Context;
@@ -57,11 +58,22 @@ impl<T> HasEncodedLen<T> for NoCodec {
 pub struct WalContext<Codec> {
     pub path: PathBuf,
     pub codec: Codec,
+    minimum_replay_height: Option<NonZeroU64>,
 }
 
 impl<Codec> WalContext<Codec> {
     pub fn new(path: PathBuf, codec: Codec) -> Self {
-        Self { path, codec }
+        Self {
+            path,
+            codec,
+            minimum_replay_height: None,
+        }
+    }
+
+    /// Refuse to recover unfinished signing history below this height.
+    pub fn with_minimum_replay_height(mut self, height: NonZeroU64) -> Self {
+        self.minimum_replay_height = Some(height);
+        self
     }
 }
 
@@ -852,12 +864,13 @@ where
             let wal = match wal_builder {
                 WalBuilder::Custom(wal_ref) => wal_ref,
                 WalBuilder::Default(wal_ctx) => {
-                    let spawned = spawn_wal_actor(
+                    let spawned = spawn_wal_actor_with_replay_floor(
                         &ctx,
                         wal_ctx.codec,
                         &wal_ctx.path,
                         &registry,
                         node.clone(),
+                        wal_ctx.minimum_replay_height,
                     )
                     .await?;
                     rollback.wal = Some(spawned.clone());
@@ -931,10 +944,7 @@ where
                     )
                     .map_err(|error| error.to_string())
                 }),
-                ChildRegistration::safety_hang_survivor(
-                    "application connector",
-                    connector.get_cell(),
-                ),
+                ChildRegistration::ordinary("application connector", connector.get_cell()),
                 ChildRegistration::shutdown_first("consensus", consensus.get_cell()),
             ];
             if let Some(sync) = &sync {

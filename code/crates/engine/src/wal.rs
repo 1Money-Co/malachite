@@ -1,5 +1,6 @@
 use std::io;
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use eyre::eyre;
@@ -49,8 +50,29 @@ where
         span: tracing::Span,
         node: NodeRef,
     ) -> Result<WalRef<Ctx>, SpawnErr> {
-        let (actor_ref, _) =
-            Actor::spawn(None, Self::new(span), Args { path, codec, node }).await?;
+        Self::spawn_with_replay_floor(_ctx, codec, path, _metrics, span, node, None).await
+    }
+
+    pub async fn spawn_with_replay_floor(
+        _ctx: &Ctx,
+        codec: Codec,
+        path: PathBuf,
+        _metrics: SharedRegistry,
+        span: tracing::Span,
+        node: NodeRef,
+        minimum_replay_height: Option<NonZeroU64>,
+    ) -> Result<WalRef<Ctx>, SpawnErr> {
+        let (actor_ref, _) = Actor::spawn(
+            None,
+            Self::new(span),
+            Args {
+                path,
+                codec,
+                node,
+                minimum_replay_height,
+            },
+        )
+        .await?;
         Ok(actor_ref)
     }
 }
@@ -81,6 +103,7 @@ pub struct Args<Codec> {
     pub path: PathBuf,
     pub codec: Codec,
     pub node: NodeRef,
+    pub minimum_replay_height: Option<NonZeroU64>,
 }
 
 pub struct State<Ctx: Context> {
@@ -271,11 +294,18 @@ where
         _myself: WalRef<Ctx>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let Args { path, codec, node } = args;
+        let Args {
+            path,
+            codec,
+            node,
+            minimum_replay_height,
+        } = args;
         let (log, codec) = tokio::task::spawn_blocking(move || {
-            let log = wal::RecoveryLog::open(&path, |bytes| {
-                decode_entry::<Ctx, _, _>(&codec, io::Cursor::new(bytes)).map(|_| ())
-            })?;
+            let log = wal::RecoveryLog::open_with_replay_floor(
+                &path,
+                |bytes| decode_entry::<Ctx, _, _>(&codec, io::Cursor::new(bytes)).map(|_| ()),
+                minimum_replay_height,
+            )?;
             if let Some(archive) = log.recovered_tail() {
                 warn!(archive = %archive.display(), "Recovered incomplete uncommitted WAL frame");
             }

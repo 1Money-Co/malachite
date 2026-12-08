@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -85,7 +86,17 @@ impl RecoveryLog {
     /// accepting a checkpoint or preserving and trimming an incomplete uncommitted frame.
     pub fn open(
         path: impl AsRef<Path>,
+        validate: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::open_with_replay_floor(path, validate, None)
+    }
+
+    /// Reject a WAL that could still require an older consensus mode. The floor is checked
+    /// under the WAL lock before making any change to existing history or its sidecars.
+    pub fn open_with_replay_floor(
+        path: impl AsRef<Path>,
         mut validate: impl FnMut(&[u8]) -> io::Result<()>,
+        minimum_replay_height: Option<NonZeroU64>,
     ) -> io::Result<Self> {
         let path = path.as_ref();
         let marker_path = companion(path, ".managed");
@@ -112,6 +123,11 @@ impl RecoveryLog {
             return Err(invalid("Managed WAL checkpoint is missing"));
         }
         if let Some((checkpoint, Some(target))) = metadata {
+            if minimum_replay_height
+                .is_some_and(|floor| checkpoint.sequence < floor.get() || target < floor.get())
+            {
+                return Err(invalid("Interrupted WAL reset crosses the migration boundary; recover with the v0.7 preparation binary"));
+            }
             if marker.as_ref() != Some(MAGIC) {
                 return Err(invalid("WAL reset intent has no activation record"));
             }
@@ -141,6 +157,9 @@ impl RecoveryLog {
         let version = Version::try_from(read_u32_at_start(&mut file)?)
             .map_err(|_| invalid("Invalid WAL version"))?;
         let sequence = read_u64(&mut file)?;
+        if size > HEADER_SIZE && minimum_replay_height.is_some_and(|floor| sequence < floor.get()) {
+            return Err(invalid("WAL contains pre-activation signing history; recover with the v0.7 preparation binary"));
+        }
         let previous = metadata.map(|(checkpoint, _)| checkpoint);
         let committed_end = previous.map_or(size, |checkpoint| checkpoint.end);
         if committed_end > size || previous.is_some_and(|cp| cp.sequence != sequence) {

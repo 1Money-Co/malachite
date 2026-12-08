@@ -225,3 +225,46 @@ fn finishes_a_fresh_header_after_interrupted_activation() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn phase3_pre_activation_wal_stays_fenced() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("consensus.wal");
+    let mut wal = open(&path)?;
+    wal.reset(99)?;
+    wal.append(b"unfinished pre-activation signing history")?;
+    wal.flush()?;
+    drop(wal);
+    let managed = directory.path().join("consensus.wal.managed");
+    let checkpoint = directory.path().join("consensus.wal.checkpoint");
+    let before = [
+        fs::read(&path)?,
+        fs::read(&managed)?,
+        fs::read(&checkpoint)?,
+    ];
+
+    let floor = std::num::NonZeroU64::new(100);
+    let error = RecoveryLog::open_with_replay_floor(&path, |_| Ok(()), floor).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        [
+            fs::read(&path)?,
+            fs::read(&managed)?,
+            fs::read(&checkpoint)?
+        ],
+        before
+    );
+
+    let mut prepared = open(&path)?;
+    prepared.reset(100)?;
+    prepared.append(b"post-activation signing history")?;
+    prepared.flush()?;
+    drop(prepared);
+    let mut migrated = RecoveryLog::open_with_replay_floor(&path, |_| Ok(()), floor)?;
+    assert_eq!(migrated.sequence(), 100);
+    assert_eq!(
+        migrated.iter()?.collect::<io::Result<Vec<_>>>()?,
+        [b"post-activation signing history".to_vec()]
+    );
+    Ok(())
+}

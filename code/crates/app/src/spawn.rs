@@ -1,5 +1,6 @@
 //! Utility functions for spawning the actor system and connecting it to the application.
 
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -133,19 +134,35 @@ where
     Ctx: Context,
     Codec: WalCodec<Ctx>,
 {
+    spawn_wal_actor_with_replay_floor(ctx, codec, path, registry, node, None).await
+}
+
+pub async fn spawn_wal_actor_with_replay_floor<Ctx, Codec>(
+    ctx: &Ctx,
+    codec: Codec,
+    path: &Path,
+    registry: &SharedRegistry,
+    node: NodeRef,
+    minimum_replay_height: Option<NonZeroU64>,
+) -> Result<WalRef<Ctx>>
+where
+    Ctx: Context,
+    Codec: WalCodec<Ctx>,
+{
     if !path.exists() {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
     }
 
-    Wal::spawn(
+    Wal::spawn_with_replay_floor(
         ctx,
         codec,
         path.to_owned(),
         registry.clone(),
         Span::current(),
         node,
+        minimum_replay_height,
     )
     .await
     .map_err(Into::into)

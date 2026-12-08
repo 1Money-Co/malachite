@@ -1138,7 +1138,11 @@ where
 
         match ractor::call!(self.wal, WalMsg::Append, height, entry) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(WalFailure::Write(e)),
+            Ok(Err(e)) => {
+                self.tx_event
+                    .send(|| Event::WalWriteError(Arc::new(eyre!("{e:#}"))));
+                Err(WalFailure::Write(e))
+            }
             Err(e) => Err(WalFailure::Transport(e.to_string())),
         }
     }
@@ -1150,7 +1154,11 @@ where
 
         match ractor::call!(self.wal, WalMsg::Flush) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(WalFailure::Flush(e)),
+            Ok(Err(e)) => {
+                self.tx_event
+                    .send(|| Event::WalWriteError(Arc::new(eyre!("{e:#}"))));
+                Err(WalFailure::Flush(e))
+            }
             Err(e) => Err(WalFailure::Transport(e.to_string())),
         }
     }

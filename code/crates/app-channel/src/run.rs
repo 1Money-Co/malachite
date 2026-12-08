@@ -47,6 +47,14 @@ impl EngineHandle {
             safety_hang,
         }
     }
+
+    /// Stop the supervisor and wait for its ordered child shutdown.
+    pub async fn shutdown(&self, reason: Option<String>) -> Result<()> {
+        self.actor
+            .stop_and_wait(reason, None)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 /// Start the consensus engine with default actors.
