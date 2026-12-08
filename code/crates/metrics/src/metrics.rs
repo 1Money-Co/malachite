@@ -35,6 +35,84 @@ impl TimePerStep {
     }
 }
 
+/// Label set for the `dropped_buffered_messages` metric.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct DropReasonLabel {
+    reason: DropReason,
+}
+
+impl DropReasonLabel {
+    pub fn new(reason: DropReason) -> Self {
+        Self { reason }
+    }
+}
+
+/// Why a message was dropped from the buffer.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum DropReason {
+    /// The buffer was already at capacity.
+    BufferFull,
+}
+
+/// Encoded by hand rather than derived: the derive emits the variant name
+/// verbatim, which would render label values in CamelCase.
+impl EncodeLabelValue for DropReason {
+    fn encode(
+        &self,
+        encoder: &mut prometheus_client::encoding::LabelValueEncoder,
+    ) -> Result<(), std::fmt::Error> {
+        encoder.write_str(match self {
+            DropReason::BufferFull => "buffer_full",
+        })
+    }
+}
+
+/// Label set for the `signing_refusals` metric.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SigningRefusalLabel {
+    kind: RefusedMessage,
+}
+
+impl SigningRefusalLabel {
+    pub fn new(kind: RefusedMessage) -> Self {
+        Self { kind }
+    }
+}
+
+/// Label set for the `signing_errors` metric.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SigningErrorLabel {
+    kind: RefusedMessage,
+}
+
+impl SigningErrorLabel {
+    pub fn new(kind: RefusedMessage) -> Self {
+        Self { kind }
+    }
+}
+
+/// The kind of message the signer refused, or failed, to sign.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum RefusedMessage {
+    Prevote,
+    Precommit,
+    Proposal,
+}
+
+/// Encoded by hand rather than derived, for the same reason as [`DropReason`].
+impl EncodeLabelValue for RefusedMessage {
+    fn encode(
+        &self,
+        encoder: &mut prometheus_client::encoding::LabelValueEncoder,
+    ) -> Result<(), std::fmt::Error> {
+        encoder.write_str(match self {
+            RefusedMessage::Prevote => "prevote",
+            RefusedMessage::Precommit => "precommit",
+            RefusedMessage::Proposal => "proposal",
+        })
+    }
+}
+
 /// This wrapper allows us to derive `AsLabelValue` for `Step` without
 /// running into Rust orphan rules, cf. <https://rust-lang.github.io/chalk/book/clauses/coherence.html>
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -84,6 +162,12 @@ pub struct Inner {
     /// Time taken to verify a signature
     pub signature_verification_time: Histogram,
 
+    /// Number of messages the signer refused to sign, by message kind
+    pub signing_refusals: Family<SigningRefusalLabel, Counter>,
+
+    /// Number of messages the signer failed to sign, by message kind
+    pub signing_errors: Family<SigningErrorLabel, Counter>,
+
     /// Number of heights in the consensus input queue
     pub queue_heights: Gauge,
 
@@ -99,8 +183,25 @@ pub struct Inner {
     /// Number of additional precommits received during finalization period
     pub additional_precommits: Counter,
 
-    /// Whether the node has entered the safety-hang state.
+    /// Node-level safety failure indicator.
+    /// 1 when the node has entered the safety-hang state (e.g. WAL failure or WAL worker thread panic), 0 otherwise.
     pub node_safety_failure: Gauge,
+
+    /// Number of votes dropped because their round exceeded the future-round lookahead
+    pub dropped_future_round_votes: Counter,
+
+    /// Number of proposals dropped because their round exceeded the future-round lookahead
+    pub dropped_future_round_proposals: Counter,
+
+    /// Number of proposals dropped because the per-(height, round) cap was reached
+    pub dropped_capped_proposals: Counter,
+
+    /// Number of proposed values dropped because the per-(height, round) cap was reached
+    pub dropped_capped_proposed_values: Counter,
+
+    /// Number of messages that were discarded instead of being delivered to
+    /// consensus because the buffer was full when they arrived
+    pub dropped_buffered_messages: Family<DropReasonLabel, Counter>,
 
     /// Internal state for measuring time taken for consensus
     instant_consensus_started: Arc<AtomicInstant>,
@@ -115,10 +216,12 @@ pub struct Inner {
 impl Metrics {
     pub fn new() -> Self {
         Self(Arc::new(Inner {
-            consensus_time: Histogram::new(linear_buckets(0.0, 0.1, 20)),
-            time_per_block: Histogram::new(linear_buckets(0.0, 0.1, 20)),
+            // 50ms to ~14.6s (exp, factor 1.5): dense resolution in the 100-500ms
+            // hot range while still capturing multi-round / abnormal block times.
+            consensus_time: Histogram::new(exponential_buckets(0.05, 1.5, 15)),
+            time_per_block: Histogram::new(exponential_buckets(0.05, 1.5, 15)),
             time_per_step: Family::new_with_constructor(|| {
-                Histogram::new(linear_buckets(0.0, 0.1, 20))
+                Histogram::new(exponential_buckets(0.05, 1.5, 15))
             }),
             consensus_round: Histogram::new(linear_buckets(0.0, 1.0, 20)),
             proposal_round: Histogram::new(linear_buckets(0.0, 1.0, 20)),
@@ -126,14 +229,23 @@ impl Metrics {
             connected_peers: Gauge::default(),
             height: Gauge::default(),
             round: Gauge::default(),
-            signature_signing_time: Histogram::new(exponential_buckets(0.001, 2.0, 10)),
-            signature_verification_time: Histogram::new(exponential_buckets(0.001, 2.0, 10)),
+            // 0.1ms to ~819ms (exp, factor 2.0): captures sub-millisecond
+            // verification times and signing outliers up to the rebroadcast timeout.
+            signature_signing_time: Histogram::new(exponential_buckets(0.0001, 2.0, 14)),
+            signature_verification_time: Histogram::new(exponential_buckets(0.0001, 2.0, 14)),
+            signing_refusals: Family::default(),
+            signing_errors: Family::default(),
             queue_heights: Gauge::default(),
             queue_size: Gauge::default(),
             equivocation_votes: Counter::default(),
             equivocation_proposals: Counter::default(),
             additional_precommits: Counter::default(),
             node_safety_failure: Gauge::default(),
+            dropped_future_round_votes: Counter::default(),
+            dropped_future_round_proposals: Counter::default(),
+            dropped_capped_proposals: Counter::default(),
+            dropped_capped_proposed_values: Counter::default(),
+            dropped_buffered_messages: Family::default(),
             instant_consensus_started: Arc::new(AtomicInstant::empty()),
             instant_block_started: Arc::new(AtomicInstant::empty()),
             instant_step_started: Arc::new(Mutex::new((Step::Unstarted, Instant::now()))),
@@ -211,6 +323,18 @@ impl Metrics {
             );
 
             registry.register(
+                "signing_refusals",
+                "Number of messages the signer refused to sign, by message kind: prevote, precommit or proposal. Consensus abstains, and asks again for a vote at every rebroadcast timeout of the round, each counted here",
+                metrics.signing_refusals.clone(),
+            );
+
+            registry.register(
+                "signing_errors",
+                "Number of messages the signer failed to sign because it returned an error, by message kind: prevote, precommit or proposal. Consensus abstains, and asks again for a vote at every rebroadcast timeout of the round, each counted here",
+                metrics.signing_errors.clone(),
+            );
+
+            registry.register(
                 "queue_heights",
                 "Number of heights in the consensus input queue",
                 metrics.queue_heights.clone(),
@@ -241,8 +365,38 @@ impl Metrics {
             );
 
             registry.register(
+                "dropped_future_round_votes",
+                "Number of votes dropped because their round exceeded the future-round lookahead",
+                metrics.dropped_future_round_votes.clone(),
+            );
+
+            registry.register(
+                "dropped_future_round_proposals",
+                "Number of proposals dropped because their round exceeded the future-round lookahead",
+                metrics.dropped_future_round_proposals.clone(),
+            );
+
+            registry.register(
+                "dropped_capped_proposals",
+                "Number of proposals dropped because the per-(height, round) cap was reached",
+                metrics.dropped_capped_proposals.clone(),
+            );
+
+            registry.register(
+                "dropped_capped_proposed_values",
+                "Number of proposed values dropped because the per-(height, round) cap was reached",
+                metrics.dropped_capped_proposed_values.clone(),
+            );
+
+            registry.register(
+                "dropped_buffered_messages",
+                "Number of messages that were discarded instead of being delivered to consensus, by drop reason: the buffer was full when the message arrived",
+                metrics.dropped_buffered_messages.clone(),
+            );
+
+            registry.register(
                 "node_safety_failure",
-                "1 while the node is safety-hung after a safety-critical failure",
+                "1 when the node has entered the safety-hang state (e.g. WAL failure or WAL worker thread panic), 0 otherwise. Stays at 1 until the operator restarts the process.",
                 metrics.node_safety_failure.clone(),
             );
         });
@@ -281,6 +435,10 @@ impl Metrics {
         *guard = (step, Instant::now());
     }
 
+    /// Mark the node as having entered the safety-hang state.
+    ///
+    /// Idempotent — repeated calls are a no-op. The gauge stays at 1
+    /// until the process is restarted.
     pub fn set_safety_failure(&self) {
         self.node_safety_failure.set(1);
     }
@@ -359,5 +517,61 @@ impl AtomicInstant {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus_client::encoding::text::encode;
+    use prometheus_client::registry::Registry;
+
+    use super::*;
+
+    #[test]
+    fn signing_refusals_are_labelled_by_message_kind() {
+        let metrics = Metrics::new();
+        let mut registry = Registry::default();
+        registry.register("signing_refusals", "", metrics.signing_refusals.clone());
+
+        for (kind, label) in [
+            (RefusedMessage::Prevote, "prevote"),
+            (RefusedMessage::Precommit, "precommit"),
+            (RefusedMessage::Proposal, "proposal"),
+        ] {
+            metrics
+                .signing_refusals
+                .get_or_create(&SigningRefusalLabel::new(kind))
+                .inc();
+
+            let mut out = String::new();
+            encode(&mut out, &registry).unwrap();
+
+            let expected = format!("signing_refusals_total{{kind=\"{label}\"}} 1");
+            assert!(out.contains(&expected), "missing `{expected}` in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn signing_errors_are_labelled_by_message_kind() {
+        let metrics = Metrics::new();
+        let mut registry = Registry::default();
+        registry.register("signing_errors", "", metrics.signing_errors.clone());
+
+        for (kind, label) in [
+            (RefusedMessage::Prevote, "prevote"),
+            (RefusedMessage::Precommit, "precommit"),
+            (RefusedMessage::Proposal, "proposal"),
+        ] {
+            metrics
+                .signing_errors
+                .get_or_create(&SigningErrorLabel::new(kind))
+                .inc();
+
+            let mut out = String::new();
+            encode(&mut out, &registry).unwrap();
+
+            let expected = format!("signing_errors_total{{kind=\"{label}\"}} 1");
+            assert!(out.contains(&expected), "missing `{expected}` in:\n{out}");
+        }
     }
 }

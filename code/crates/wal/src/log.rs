@@ -526,7 +526,7 @@ where
     /// * `sequence` - New sequence number to start from
     ///
     /// # Returns
-    /// * `Ok(())` - WAL was successfully restarted
+    /// * `Ok(())` - WAL was successfully reset
     /// * `Err` - If file operations fail
     pub fn reset(&mut self, sequence: u64) -> io::Result<()> {
         // Reset sequence number and entry count

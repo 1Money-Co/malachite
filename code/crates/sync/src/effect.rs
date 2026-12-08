@@ -85,6 +85,14 @@ pub enum Effect<Ctx: Context> {
         ValueResponse<Ctx>,
         resume::Continue,
     ),
+
+    /// Cancel an in-flight ValueSync request.
+    ///
+    /// Emitted when an outbound request is abandoned (timer fired, or the sync
+    /// state machine pruned/cleared the pending entry). The engine should cancel
+    /// the request timer, drop its in-flight entry, and ask the network layer to
+    /// discard any late response.
+    CancelValueRequest(OutboundRequestId, resume::Continue),
 }
 
 pub mod resume {

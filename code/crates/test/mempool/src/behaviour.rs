@@ -1,5 +1,4 @@
-// Newer compilers flag unreachable conversion arms emitted by the
-// NetworkBehaviour derive for child behaviours with uninhabited events.
+// The `NetworkBehaviour` derive emits unreachable code (libp2p/rust-libp2p#6600).
 #![allow(unreachable_code)]
 
 use std::time::Duration;

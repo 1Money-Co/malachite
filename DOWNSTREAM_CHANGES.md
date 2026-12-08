@@ -1,5 +1,25 @@
 # 1Money downstream changes
 
+## v0.9.0 Phase 3 reconciliation
+
+Starting fork `924ddf6503527c8831abe3bd78de361a027bd396`. Exact Circle base
+`64f68282092971d4d0d27240f274a4bb5ad1a614`. Emerald integration is tracked in
+[om-emerald#49](https://github.com/1Money-Co/om-emerald/issues/49).
+
+| Behavior | Fork provenance | v0.9.0 reconciliation and evidence |
+| --- | --- | --- |
+| Authenticated WAL checkpoints and reset | `76ef386c`, `68de0d58`, `2eb47eef` | Preserve frame and sidecar formats. Exercise torn tails, corrupt records, and repeated reset recovery. |
+| Non-mutating reads, newer signing history and replay ordering | `43c663c3`, `c03947c5`, `352e3966` | Port the worker to v0.9 inputs. Retain the newer WAL height and validate and index replay before startup effects. |
+| Worker liveness and shutdown | `78c617c8`, `8f076d0e`, `9828de16` | Keep worker probe, join and producer-before-WAL shutdown. Preserve upstream safety-halt watch and worker panic handling. |
+| Transactional builder startup | `9828de16`, `924ddf65` | Register children after successful spawn. Stop owned actors on failure; exercise a caller-owned WAL under an invalid sync config. |
+| Local sync retry identity | `58214581`, `b343220f` | Use v0.9 outcomes. Scope the backoff timer and release to the originating request, with a stale replacement regression. |
+| Buffered ranges, eager restart and early status | `58214581`, `59b889ba`, `6a9ce592`, `b343220f` | Revalidate v0.9 queue and subscription-triggered status on the earlier fixtures before asserting parity. |
+| Cross-round validity and validator proof reconnect | `4fd31aa3`, `23adbd9c` | Revalidate v0.9 proposal keeper, proof admission and reconnect with the earlier fixtures and Emerald release pair. |
+| Proposal mode transition | `924ddf65` | Keep scheduled activation on the preparation release. Phase 3 uses fixed ProposalAndParts after local signing-history preflight. |
+
+Phase 4 tracks upstream contributions and fork retirement. This section records the v0.9 reconciliation; the
+historical v0.7 tables below preserve the original decisions and evidence.
+
 ## v0.7.0 integration checkpoint
 
 Phase 2 starts from the merged rc.3 reconciliation and preserves two distinct Circle ancestry checkpoints:

@@ -507,7 +507,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interrupted_forward_reset_waits_for_host_across_disk_boundaries() -> io::Result<()> {
+    fn phase3_managed_reset_recovers_twice() -> io::Result<()> {
         for (shorten, sequence_bytes) in [(false, 0), (true, 0), (true, 4), (true, 8), (false, 8)] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("consensus.wal");
@@ -528,11 +528,14 @@ mod tests {
             drop(wal);
 
             let before = fs::read(&path)?;
+            for _ in 0..2 {
+                let mut reopened = RecoveryLog::open(&path, |_| Ok(()))?;
+                assert!(reopened.iter().is_err());
+                assert!(reopened.append(b"new signing choice").is_err());
+                assert!(reopened.confirm_pending_reset(7).is_err());
+                assert_eq!(fs::read(&path)?, before);
+            }
             let mut reopened = RecoveryLog::open(&path, |_| Ok(()))?;
-            assert!(reopened.iter().is_err());
-            assert!(reopened.append(b"new signing choice").is_err());
-            assert!(reopened.confirm_pending_reset(7).is_err());
-            assert_eq!(fs::read(&path)?, before);
             assert!(reopened.confirm_pending_reset(target)?);
             assert_eq!(reopened.sequence(), target);
             assert_eq!(reopened.iter()?.count(), 0);

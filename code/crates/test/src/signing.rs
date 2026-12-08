@@ -1,10 +1,57 @@
 use async_trait::async_trait;
 use bytes::Bytes;
+use core::mem::size_of;
+use std::sync::Arc;
 
-use malachitebft_core_types::{SignedExtension, SignedProposal, SignedVote, ValidatorProof};
+use malachitebft_core_types::{
+    NilOrVal, Round, SignedExtension, SignedMessage, SignedProposal, SignedVote, ValidatorProof,
+    VoteExtensionScope,
+};
 use malachitebft_signing::{Error, Signer, VerificationResult, Verifier};
 
-use crate::{Proposal, TestContext, Vote};
+use crate::middleware::Middleware;
+use crate::{Height, Proposal, TestContext, Vote};
+
+/// Domain-separation tag for vote-extension signatures.
+///
+/// Differentiates the vote-extension preimage from other signed messages in
+/// the system (votes, proposals, validator proofs). The version suffix lets
+/// us bump the canonical envelope without ambiguity.
+const VOTE_EXTENSION_DOMAIN: &[u8] = b"malachitebft/vote-extension/v1\0";
+
+/// Build the canonical preimage that binds a vote extension to its precommit scope.
+///
+/// The preimage is
+/// `DOMAIN || precommit_len || precommit_sign_bytes || extension_len || extension_bytes`,
+/// where `precommit_sign_bytes` is the same canonical form already used to sign
+/// the underlying precommit vote (so the binding is over height, round,
+/// value_id, vote_type=Precommit, and validator_address).
+fn vote_extension_sign_bytes(
+    scope: &VoteExtensionScope<TestContext>,
+    extension: &Bytes,
+) -> Vec<u8> {
+    let precommit = Vote::new_precommit(
+        scope.height,
+        scope.round,
+        NilOrVal::Val(scope.value_id),
+        scope.validator_address,
+    );
+    let precommit_bytes = precommit.to_sign_bytes();
+
+    let mut buf = Vec::with_capacity(
+        VOTE_EXTENSION_DOMAIN.len()
+            + size_of::<u64>()
+            + precommit_bytes.len()
+            + size_of::<u64>()
+            + extension.len(),
+    );
+    buf.extend_from_slice(VOTE_EXTENSION_DOMAIN);
+    buf.extend_from_slice(&(precommit_bytes.len() as u64).to_be_bytes());
+    buf.extend_from_slice(&precommit_bytes);
+    buf.extend_from_slice(&(extension.len() as u64).to_be_bytes());
+    buf.extend_from_slice(extension);
+    buf
+}
 
 pub use malachitebft_signing_ed25519::*;
 
@@ -63,12 +110,14 @@ impl Verifier<TestContext> for Ed25519Verifier {
 
     async fn verify_signed_vote_extension(
         &self,
+        scope: &VoteExtensionScope<TestContext>,
         extension: &Bytes,
         signature: &Signature,
         public_key: &PublicKey,
     ) -> Result<VerificationResult, Error> {
+        let preimage = vote_extension_sign_bytes(scope, extension);
         Ok(VerificationResult::from_bool(
-            public_key.verify(extension.as_ref(), signature).is_ok(),
+            public_key.verify(&preimage, signature).is_ok(),
         ))
     }
 
@@ -92,11 +141,33 @@ impl Verifier<TestContext> for Ed25519Verifier {
 #[derive(Debug)]
 pub struct Ed25519Signer {
     private_key: PrivateKey,
+    middleware: Option<Arc<dyn Middleware>>,
 }
 
 impl Ed25519Signer {
     pub fn new(private_key: PrivateKey) -> Self {
-        Self { private_key }
+        Self {
+            private_key,
+            middleware: None,
+        }
+    }
+
+    /// A signer that fails to sign the votes and proposals for which
+    /// [`Middleware::fail_signing`] returns true.
+    pub fn with_middleware(private_key: PrivateKey, middleware: Arc<dyn Middleware>) -> Self {
+        Self {
+            private_key,
+            middleware: Some(middleware),
+        }
+    }
+
+    fn fail_signing(&self, height: Height, round: Round) -> Result<(), Error> {
+        match &self.middleware {
+            Some(middleware) if middleware.fail_signing(height, round) => {
+                Err(Error::from_source("simulated signer outage"))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn private_key(&self) -> &PrivateKey {
@@ -138,12 +209,13 @@ impl Verifier<TestContext> for Ed25519Signer {
 
     async fn verify_signed_vote_extension(
         &self,
+        scope: &VoteExtensionScope<TestContext>,
         extension: &Bytes,
         signature: &Signature,
         public_key: &PublicKey,
     ) -> Result<VerificationResult, Error> {
         Ed25519Verifier
-            .verify_signed_vote_extension(extension, signature, public_key)
+            .verify_signed_vote_extension(scope, extension, signature, public_key)
             .await
     }
 
@@ -157,27 +229,31 @@ impl Verifier<TestContext> for Ed25519Signer {
 
 #[async_trait]
 impl Signer<TestContext> for Ed25519Signer {
-    async fn sign_vote(&self, vote: Vote) -> Result<SignedVote<TestContext>, Error> {
+    /// A local key never refuses, so this is always `Some`.
+    async fn sign_vote(&self, vote: Vote) -> Result<Option<SignedVote<TestContext>>, Error> {
+        self.fail_signing(vote.height, vote.round)?;
         let signature = self.sign(&vote.to_sign_bytes());
-        Ok(SignedVote::new(vote, signature))
+        Ok(Some(SignedVote::new(vote, signature)))
     }
 
+    /// A local key never refuses, so this is always `Some`.
     async fn sign_proposal(
         &self,
         proposal: Proposal,
-    ) -> Result<SignedProposal<TestContext>, Error> {
+    ) -> Result<Option<SignedProposal<TestContext>>, Error> {
+        self.fail_signing(proposal.height, proposal.round)?;
         let signature = self.private_key.sign(&proposal.to_sign_bytes());
-        Ok(SignedProposal::new(proposal, signature))
+        Ok(Some(SignedProposal::new(proposal, signature)))
     }
 
     async fn sign_vote_extension(
         &self,
+        scope: VoteExtensionScope<TestContext>,
         extension: Bytes,
     ) -> Result<SignedExtension<TestContext>, Error> {
-        let signature = self.private_key.sign(extension.as_ref());
-        Ok(malachitebft_core_types::SignedMessage::new(
-            extension, signature,
-        ))
+        let preimage = vote_extension_sign_bytes(&scope, &extension);
+        let signature = self.private_key.sign(&preimage);
+        Ok(SignedMessage::new(extension, signature))
     }
 
     async fn sign_validator_proof(

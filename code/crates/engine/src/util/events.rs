@@ -6,8 +6,8 @@ use derive_where::derive_where;
 use tokio::sync::broadcast;
 
 use malachitebft_core_consensus::{
-    Error as ConsensusError, LocallyProposedValue, MisbehaviorEvidence, ProposedValue, Role,
-    SignedConsensusMsg, WalEntry,
+    Error as ConsensusError, Input, LocallyProposedValue, MisbehaviorEvidence, ProposedValue, Role,
+    SignedConsensusMsg,
 };
 use malachitebft_core_types::{
     CommitCertificate, Context, PolkaCertificate, Round, RoundCertificate, SignedVote, ValueOrigin,
@@ -45,7 +45,7 @@ impl<Ctx: Context> Default for TxEvent<Ctx> {
 
 #[derive_where(Clone, Debug)]
 pub enum Event<Ctx: Context> {
-    StartedHeight(Ctx::Height, bool),
+    StartedHeight(Ctx::Height),
     StartedRound(Ctx::Height, Round, Ctx::Address, Role),
     Published(SignedConsensusMsg<Ctx>),
     Received(SignedConsensusMsg<Ctx>),
@@ -63,20 +63,17 @@ pub enum Event<Ctx: Context> {
     SkipRoundCertificate(RoundCertificate<Ctx>),
     PolkaCertificate(PolkaCertificate<Ctx>),
     WalReplayBegin(Ctx::Height, usize),
-    WalReplayEntry(WalEntry<Ctx>),
+    WalReplayEntry(Input<Ctx>),
     WalReplayDone(Ctx::Height),
     WalReplayError(Arc<ConsensusError<Ctx>>),
     WalResetError(Arc<eyre::Report>),
-    WalWriteError(Arc<eyre::Report>),
     WalCorrupted(Arc<io::Error>),
 }
 
 impl<Ctx: Context> fmt::Display for Event<Ctx> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Event::StartedHeight(height, restart) => {
-                write!(f, "StartedHeight(height: {height}, restart: {restart})")
-            }
+            Event::StartedHeight(height) => write!(f, "StartedHeight(height: {height})"),
             Event::StartedRound(height, round, proposer, role) => {
                 write!(f, "StartedRound(height: {height}, round: {round}, proposer: {proposer}, role: {role:?})")
             }
@@ -130,7 +127,6 @@ impl<Ctx: Context> fmt::Display for Event<Ctx> {
             Event::WalReplayDone(height) => write!(f, "WalReplayDone(height: {height})"),
             Event::WalReplayError(error) => write!(f, "WalReplayError({error})"),
             Event::WalResetError(error) => write!(f, "WalResetError({error})"),
-            Event::WalWriteError(error) => write!(f, "WalWriteError({error})"),
             Event::WalCorrupted(error) => write!(f, "WalCorrupted(error: {error:?})"),
 
             Event::PolkaCertificate(certificate) => {

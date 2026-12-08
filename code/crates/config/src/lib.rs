@@ -34,6 +34,92 @@ impl Default for ProtocolNames {
     }
 }
 
+/// GossipSub topic / broadcast channel names.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChannelNames {
+    pub consensus: String,
+
+    pub proposal_parts: String,
+
+    pub sync: String,
+
+    pub liveness: String,
+}
+
+impl Default for ChannelNames {
+    fn default() -> Self {
+        Self {
+            consensus: "/consensus".to_string(),
+            proposal_parts: "/proposal_parts".to_string(),
+            sync: "/sync".to_string(),
+            liveness: "/liveness".to_string(),
+        }
+    }
+}
+
+/// This structure contains optional application-payload limits for GossipSub topics.
+///
+/// Malachite adds signed-message overhead when it sets the corresponding wire limit. Topics without
+/// a per-topic limit use the global wire limit in [`P2pConfig::pubsub_max_size`]. Value sync always
+/// uses the Broadcast protocol, so it has no per-topic GossipSub limit.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PubSubMaxSizePerTopic {
+    pub consensus: Option<ByteSize>,
+    pub proposal_parts: Option<ByteSize>,
+    pub liveness: Option<ByteSize>,
+}
+
+/// Errors returned by [`ChannelNames::validate`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ChannelNamesError {
+    #[error("channel name for `{0}` must not be empty")]
+    Empty(&'static str),
+
+    #[error("channel name `{name}` is used for both `{first}` and `{second}`")]
+    Duplicate {
+        name: String,
+        first: &'static str,
+        second: &'static str,
+    },
+}
+
+impl ChannelNames {
+    /// Validate that all channel names are non-empty and pairwise distinct.
+    ///
+    /// GossipSub and broadcast topics are derived solely from these strings,
+    /// so duplicates would cause messages to be silently misrouted between
+    /// logical channels (see `Channel::from_gossipsub_topic_hash`).
+    pub fn validate(&self) -> Result<(), ChannelNamesError> {
+        let entries = [
+            ("consensus", self.consensus.as_str()),
+            ("proposal_parts", self.proposal_parts.as_str()),
+            ("sync", self.sync.as_str()),
+            ("liveness", self.liveness.as_str()),
+        ];
+
+        for (field, name) in entries {
+            if name.is_empty() {
+                return Err(ChannelNamesError::Empty(field));
+            }
+        }
+
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                if entries[i].1 == entries[j].1 {
+                    return Err(ChannelNamesError::Duplicate {
+                        name: entries[i].1.to_string(),
+                        first: entries[i].0,
+                        second: entries[j].0,
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// P2P configuration options
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct P2pConfig {
@@ -54,8 +140,12 @@ pub struct P2pConfig {
     /// The type of pub-sub protocol to use for consensus
     pub protocol: PubSubProtocol,
 
-    /// The maximum size of messages to send over pub-sub
+    /// The maximum wire size of messages to send over pub-sub
     pub pubsub_max_size: ByteSize,
+
+    /// Optional application-payload limits for individual GossipSub topics.
+    #[serde(default)]
+    pub pubsub_max_size_per_topic: PubSubMaxSizePerTopic,
 
     /// The maximum size of messages to send over RPC
     pub rpc_max_size: ByteSize,
@@ -63,6 +153,10 @@ pub struct P2pConfig {
     /// Protocol name configuration
     #[serde(default)]
     pub protocol_names: ProtocolNames,
+
+    /// GossipSub / broadcast channel name configuration
+    #[serde(default)]
+    pub channel_names: ChannelNames,
 }
 
 impl Default for P2pConfig {
@@ -75,7 +169,9 @@ impl Default for P2pConfig {
             protocol: Default::default(),
             rpc_max_size: ByteSize::mib(10),
             pubsub_max_size: ByteSize::mib(4),
+            pubsub_max_size_per_topic: Default::default(),
             protocol_names: Default::default(),
+            channel_names: Default::default(),
         }
     }
 }
@@ -109,9 +205,15 @@ pub struct DiscoveryConfig {
 
     /// Maximum connections allowed per IP address.
     /// Prevents DoS attacks where an attacker generates many PeerIds from the same IP.
-    /// Defaults to num_inbound_peers (effectively disabled).
-    #[serde(default = "discovery::default_num_inbound_peers")]
+    #[serde(default = "discovery::default_max_connections_per_ip")]
     pub max_connections_per_ip: usize,
+
+    /// Minimum time between reconnections from the same IP address.
+    /// After any inbound connection from an IP closes, new inbound connections are rejected
+    /// until this duration has elapsed. Persistent peer IPs are exempt.
+    #[serde(default = "discovery::default_ip_throttle_duration")]
+    #[serde(with = "humantime_serde")]
+    pub ip_throttle_duration: Duration,
 
     /// Ephemeral connection timeout
     #[serde(default)]
@@ -140,7 +242,8 @@ impl Default for DiscoveryConfig {
             selector: Default::default(),
             num_outbound_peers: discovery::default_num_outbound_peers(),
             num_inbound_peers: discovery::default_num_inbound_peers(),
-            max_connections_per_ip: discovery::default_num_inbound_peers(),
+            max_connections_per_ip: discovery::default_max_connections_per_ip(),
+            ip_throttle_duration: discovery::default_ip_throttle_duration(),
             max_connections_per_peer: discovery::default_max_connections_per_peer(),
             ephemeral_connection_timeout: Duration::from_secs(60),
             dial_max_retries: discovery::default_dial_max_retries(),
@@ -152,6 +255,8 @@ impl Default for DiscoveryConfig {
 }
 
 mod discovery {
+    use std::time::Duration;
+
     pub fn default_num_outbound_peers() -> usize {
         50
     }
@@ -161,6 +266,10 @@ mod discovery {
     }
 
     pub fn default_max_connections_per_peer() -> usize {
+        5
+    }
+
+    pub fn default_max_connections_per_ip() -> usize {
         5
     }
 
@@ -178,6 +287,10 @@ mod discovery {
 
     pub fn default_max_peers_per_response() -> usize {
         100
+    }
+
+    pub fn default_ip_throttle_duration() -> Duration {
+        Duration::from_secs(30)
     }
 }
 
@@ -215,9 +328,16 @@ impl FromStr for BootstrapProtocol {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Selector {
-    #[default]
+    /// Selects outbound candidates round-robin across the Kademlia k-buckets, completing
+    /// with random discovered peers when the buckets do not hold enough candidates.
+    /// Spreads connections over the keyspace but is agnostic to how valuable a peer is.
     Kademlia,
+    /// Selects outbound candidates uniformly at random among the discovered peers.
     Random,
+    /// Selects outbound candidates by descending peer score, preferring higher-scored
+    /// peers (e.g. validators and persistent peers). Requires GossipSub peer scoring.
+    #[default]
+    Score,
 }
 
 impl Selector {
@@ -225,6 +345,7 @@ impl Selector {
         match self {
             Self::Kademlia => "kademlia",
             Self::Random => "random",
+            Self::Score => "score",
         }
     }
 }
@@ -236,8 +357,9 @@ impl FromStr for Selector {
         match s {
             "kademlia" => Ok(Self::Kademlia),
             "random" => Ok(Self::Random),
+            "score" => Ok(Self::Score),
             e => Err(format!(
-                "unknown selector: {e}, available: kademlia, random"
+                "unknown selector: {e}, available: kademlia, random, score"
             )),
         }
     }
@@ -401,6 +523,10 @@ impl GossipSubConfig {
 
     pub fn enable_peer_scoring(&self) -> bool {
         self.enable_peer_scoring
+    }
+
+    pub fn set_enable_peer_scoring(&mut self, enable_peer_scoring: bool) {
+        self.enable_peer_scoring = enable_peer_scoring;
     }
 
     pub fn enable_explicit_peering(&self) -> bool {
@@ -602,6 +728,42 @@ pub struct ValueSyncConfig {
 
     /// Maximum number of decided values to request in a single batch
     pub batch_size: usize,
+
+    /// Rolling window over which inbound value requests from each peer are counted
+    #[serde(
+        with = "humantime_serde",
+        default = "default_inbound_request_rate_limit_window"
+    )]
+    pub inbound_request_rate_limit_window: Duration,
+
+    /// Maximum inbound value requests accepted per peer within each rate-limit window
+    #[serde(default = "default_max_inbound_requests_per_window")]
+    pub max_inbound_requests_per_window: u32,
+
+    /// Maximum number of inbound value requests processed concurrently against the host
+    #[serde(default = "default_max_concurrent_inbound_requests")]
+    pub max_concurrent_inbound_requests: usize,
+
+    /// Maximum number of inbound value requests that may wait for a concurrent slot
+    /// once the concurrent cap is reached. Requests past this capacity are rejected.
+    #[serde(default = "default_max_pending_inbound_requests")]
+    pub max_pending_inbound_requests: usize,
+}
+
+fn default_inbound_request_rate_limit_window() -> Duration {
+    Duration::from_secs(10)
+}
+
+fn default_max_inbound_requests_per_window() -> u32 {
+    1000
+}
+
+fn default_max_concurrent_inbound_requests() -> usize {
+    32
+}
+
+fn default_max_pending_inbound_requests() -> usize {
+    64
 }
 
 impl Default for ValueSyncConfig {
@@ -616,6 +778,10 @@ impl Default for ValueSyncConfig {
             scoring_strategy: ScoringStrategy::default(),
             inactive_threshold: Duration::from_secs(60),
             batch_size: 5,
+            inbound_request_rate_limit_window: default_inbound_request_rate_limit_window(),
+            max_inbound_requests_per_window: default_max_inbound_requests_per_window(),
+            max_concurrent_inbound_requests: default_max_concurrent_inbound_requests(),
+            max_pending_inbound_requests: default_max_pending_inbound_requests(),
         }
     }
 }
@@ -674,17 +840,6 @@ pub struct ConsensusConfig {
     /// Message types that can carry values
     pub value_payload: ValuePayload,
 
-    /// First consensus height that uses `ProposalAndParts` with a `PartsOnly` base.
-    ///
-    /// Configure the same height on all validators before any validator enters it.
-    /// Keep the agreed height after activation so restarts use the correct mode for WAL replay.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_activation_height",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub proposal_and_parts_height: Option<u64>,
-
     /// Size of the gossip input queue (number of unique heights).
     /// Controls how many unique future heights of gossip messages
     /// (votes, proposals, proposed values) can be buffered.
@@ -704,48 +859,12 @@ pub struct ConsensusConfig {
     pub queue_per_height_capacity: usize,
 }
 
-fn deserialize_activation_height<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    // Match the source type before config can coerce booleans or floats into a height.
-    // Environment overrides arrive as strings and use the standard decimal u64 syntax.
-    #[derive(Deserialize)]
-    #[serde(untagged, expecting = "an unsigned integer activation height")]
-    enum ActivationHeight {
-        Integer(u64),
-        String(String),
-    }
-
-    match Option::<ActivationHeight>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(ActivationHeight::Integer(height)) => Ok(Some(height)),
-        Some(ActivationHeight::String(height)) => {
-            height.parse().map(Some).map_err(serde::de::Error::custom)
-        }
-    }
-}
-
-impl ConsensusConfig {
-    /// Validate the optional proposal mode activation schedule.
-    pub fn validate_proposal_and_parts_height(&self) -> Result<(), &'static str> {
-        match self.proposal_and_parts_height {
-            Some(0) => Err("proposal_and_parts_height must be positive"),
-            Some(_) if self.value_payload != ValuePayload::PartsOnly => {
-                Err("proposal_and_parts_height requires value_payload = parts-only")
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
 impl Default for ConsensusConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             p2p: P2pConfig::default(),
             value_payload: ValuePayload::default(),
-            proposal_and_parts_height: None,
             queue_capacity: default_queue_capacity(),
             queue_per_height_capacity: default_queue_per_height_capacity(),
         }
@@ -757,23 +876,15 @@ impl Default for ConsensusConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum ValuePayload {
     #[default]
-    PartsOnly,
-    ProposalOnly, // TODO - add small block app to test this option
     ProposalAndParts,
+    ProposalOnly, // TODO - add small block app to test this option
 }
 
 impl ValuePayload {
     pub fn include_parts(&self) -> bool {
         match self {
             Self::ProposalOnly => false,
-            Self::PartsOnly | Self::ProposalAndParts => true,
-        }
-    }
-
-    pub fn include_proposal(&self) -> bool {
-        match self {
-            Self::PartsOnly => false,
-            Self::ProposalOnly | Self::ProposalAndParts => true,
+            Self::ProposalAndParts => true,
         }
     }
 }
@@ -935,91 +1046,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proposal_mode_schedule_requires_positive_height_and_parts_only_base() {
-        for value_payload in [
-            ValuePayload::PartsOnly,
-            ValuePayload::ProposalOnly,
-            ValuePayload::ProposalAndParts,
-        ] {
-            for height in [None, Some(0), Some(2)] {
-                let config = ConsensusConfig {
-                    value_payload,
-                    proposal_and_parts_height: height,
-                    ..ConsensusConfig::default()
-                };
-                assert_eq!(
-                    config.validate_proposal_and_parts_height().is_ok(),
-                    height.is_none()
-                        || (height == Some(2) && value_payload == ValuePayload::PartsOnly),
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn proposal_mode_schedule_rejects_non_integer_values() {
-        let config = ConsensusConfig::default();
-        for (height, expected) in [
-            (config::Value::from(2_u64), Some(2)),
-            (config::Value::from("130001"), Some(130001)),
-            (config::Value::from("+3"), Some(3)),
-            (config::Value::from("003"), Some(3)),
-            (config::Value::from(true), None),
-            (config::Value::from(2.5), None),
-            (config::Value::from("yes"), None),
-            (config::Value::from("-2"), None),
-        ] {
-            let encoded = toml::to_string(&config).unwrap();
-            let result = config::Config::builder()
-                .add_source(config::File::from_str(&encoded, config::FileFormat::Toml))
-                .set_override("proposal_and_parts_height", height)
-                .unwrap()
-                .build()
-                .unwrap()
-                .try_deserialize::<ConsensusConfig>();
-            match expected {
-                Some(expected) => {
-                    assert_eq!(result.unwrap().proposal_and_parts_height, Some(expected))
-                }
-                None => assert!(result.is_err()),
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_wal_replay_delay_is_ignored() {
-        let current = r#"
-            value_payload = "parts-only"
-
-            [p2p]
-            listen_addr = "/ip4/0.0.0.0/tcp/0"
-            persistent_peers = []
-            pubsub_max_size = "4 MiB"
-            rpc_max_size = "10 MiB"
-
-            [p2p.protocol]
-            type = "gossipsub"
-        "#;
-        let legacy = r#"
-            value_payload = "parts-only"
-            wal_replay_delay = "30s"
-
-            [p2p]
-            listen_addr = "/ip4/0.0.0.0/tcp/0"
-            persistent_peers = []
-            pubsub_max_size = "4 MiB"
-            rpc_max_size = "10 MiB"
-
-            [p2p.protocol]
-            type = "gossipsub"
-        "#;
-
-        let current: ConsensusConfig = toml::from_str(current).unwrap();
-        let legacy: ConsensusConfig = toml::from_str(legacy).unwrap();
-        assert_eq!(legacy, current);
-    }
-
-    #[test]
     fn discovery_config_deserializes_without_max_peers_per_response() {
         // Configs written before this field was added should still deserialize,
         // using the default value.
@@ -1040,6 +1066,28 @@ mod tests {
         "#;
         let config: DiscoveryConfig = toml::from_str(toml).unwrap();
         assert_eq!(config.max_peers_per_response, 50);
+    }
+
+    #[test]
+    fn discovery_config_default_caps_connections_per_ip() {
+        let config = DiscoveryConfig::default();
+        assert_eq!(config.max_connections_per_ip, 5);
+    }
+
+    #[test]
+    fn discovery_config_default_max_connections_per_ip_below_num_inbound_peers() {
+        let config = DiscoveryConfig::default();
+        assert!(config.max_connections_per_ip < config.num_inbound_peers);
+    }
+
+    #[test]
+    fn discovery_config_deserializes_without_max_connections_per_ip() {
+        let toml = r#"
+            enabled = true
+        "#;
+        let config: DiscoveryConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.max_connections_per_ip, 5);
+        assert!(config.max_connections_per_ip < config.num_inbound_peers);
     }
 
     #[test]
@@ -1154,21 +1202,21 @@ mod tests {
         timeout_precommit = "1s"
         timeout_precommit_delta = "500ms"
         timeout_rebroadcast = "5s"
-        value_payload = "parts-only"
-
+        value_payload = "proposal-and-parts"
+        
         [p2p]
         listen_addr = "/ip4/0.0.0.0/tcp/0"
         persistent_peers = []
         pubsub_max_size = "4 MiB"
         rpc_max_size = "10 MiB"
-
+        
         [p2p.protocol_names]
         consensus = "/custom-network/consensus/v2"
         discovery_kad = "/custom-network/discovery/kad/v2"
         discovery_regres = "/custom-network/discovery/reqres/v2"
         sync = "/custom-network/sync/v2"
         validator_proof = "/custom-network/validator-proof/v2"
-
+        
         [p2p.protocol]
         type = "gossipsub"
         "#;
@@ -1195,6 +1243,267 @@ mod tests {
     }
 
     #[test]
+    fn channel_names_validate_accepts_default() {
+        assert_eq!(ChannelNames::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn channel_names_validate_rejects_empty() {
+        let cases = [
+            (
+                "consensus",
+                ChannelNames {
+                    consensus: String::new(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "proposal_parts",
+                ChannelNames {
+                    proposal_parts: String::new(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sync",
+                ChannelNames {
+                    sync: String::new(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "liveness",
+                ChannelNames {
+                    liveness: String::new(),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (field, names) in cases {
+            assert_eq!(names.validate(), Err(ChannelNamesError::Empty(field)));
+        }
+    }
+
+    #[test]
+    fn channel_names_validate_rejects_duplicate() {
+        let cases = [
+            (
+                "consensus",
+                "proposal_parts",
+                ChannelNames {
+                    consensus: "/dup".to_string(),
+                    proposal_parts: "/dup".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "consensus",
+                "sync",
+                ChannelNames {
+                    consensus: "/dup".to_string(),
+                    sync: "/dup".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "consensus",
+                "liveness",
+                ChannelNames {
+                    consensus: "/dup".to_string(),
+                    liveness: "/dup".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "proposal_parts",
+                "sync",
+                ChannelNames {
+                    proposal_parts: "/dup".to_string(),
+                    sync: "/dup".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "proposal_parts",
+                "liveness",
+                ChannelNames {
+                    proposal_parts: "/dup".to_string(),
+                    liveness: "/dup".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sync",
+                "liveness",
+                ChannelNames {
+                    sync: "/dup".to_string(),
+                    liveness: "/dup".to_string(),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (first, second, names) in cases {
+            assert_eq!(
+                names.validate(),
+                Err(ChannelNamesError::Duplicate {
+                    name: "/dup".to_string(),
+                    first,
+                    second,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn channel_names_default() {
+        let channel_names = ChannelNames::default();
+        assert_eq!(channel_names.consensus, "/consensus");
+        assert_eq!(channel_names.proposal_parts, "/proposal_parts");
+        assert_eq!(channel_names.sync, "/sync");
+        assert_eq!(channel_names.liveness, "/liveness");
+    }
+
+    #[test]
+    fn channel_names_serde() {
+        use serde_json;
+
+        let channel_names = ChannelNames {
+            consensus: "/custom/consensus".to_string(),
+            proposal_parts: "/custom/proposal_parts".to_string(),
+            sync: "/custom/sync".to_string(),
+            liveness: "/custom/liveness".to_string(),
+        };
+
+        let json = serde_json::to_string(&channel_names).unwrap();
+        let deserialized: ChannelNames = serde_json::from_str(&json).unwrap();
+        assert_eq!(channel_names, deserialized);
+    }
+
+    #[test]
+    fn p2p_config_with_channel_names() {
+        let config = P2pConfig::default();
+        assert_eq!(config.channel_names, ChannelNames::default());
+
+        let custom_channel_names = ChannelNames {
+            consensus: "/app/consensus/v1".to_string(),
+            proposal_parts: "/app/proposal_parts/v1".to_string(),
+            sync: "/app/sync/v1".to_string(),
+            liveness: "/app/liveness/v1".to_string(),
+        };
+
+        let config_with_custom = P2pConfig {
+            channel_names: custom_channel_names.clone(),
+            ..Default::default()
+        };
+
+        assert_eq!(config_with_custom.channel_names, custom_channel_names);
+    }
+
+    #[test]
+    fn channel_names_toml_deserialization() {
+        let toml_content = r#"
+        timeout_propose = "3s"
+        timeout_propose_delta = "500ms"
+        timeout_prevote = "1s"
+        timeout_prevote_delta = "500ms"
+        timeout_precommit = "1s"
+        timeout_precommit_delta = "500ms"
+        timeout_rebroadcast = "5s"
+        value_payload = "proposal-and-parts"
+
+        [p2p]
+        listen_addr = "/ip4/0.0.0.0/tcp/0"
+        persistent_peers = []
+        pubsub_max_size = "4 MiB"
+        rpc_max_size = "10 MiB"
+
+        [p2p.channel_names]
+        consensus = "/custom/consensus/v2"
+        proposal_parts = "/custom/proposal_parts/v2"
+        sync = "/custom/sync/v2"
+        liveness = "/custom/liveness/v2"
+
+        [p2p.protocol]
+        type = "gossipsub"
+        "#;
+
+        let config: ConsensusConfig = toml::from_str(toml_content).unwrap();
+
+        assert_eq!(config.p2p.channel_names.consensus, "/custom/consensus/v2");
+        assert_eq!(
+            config.p2p.channel_names.proposal_parts,
+            "/custom/proposal_parts/v2"
+        );
+        assert_eq!(config.p2p.channel_names.sync, "/custom/sync/v2");
+        assert_eq!(config.p2p.channel_names.liveness, "/custom/liveness/v2");
+    }
+
+    #[test]
+    fn pubsub_max_size_per_topic_toml_deserialization() {
+        let toml_content = r#"
+        timeout_propose = "3s"
+        timeout_propose_delta = "500ms"
+        timeout_prevote = "1s"
+        timeout_prevote_delta = "500ms"
+        timeout_precommit = "1s"
+        timeout_precommit_delta = "500ms"
+        timeout_rebroadcast = "5s"
+        value_payload = "proposal-and-parts"
+
+        [p2p]
+        listen_addr = "/ip4/0.0.0.0/tcp/0"
+        persistent_peers = []
+        pubsub_max_size = "4 MiB"
+        rpc_max_size = "10 MiB"
+
+        [p2p.pubsub_max_size_per_topic]
+        proposal_parts = "130 KiB"
+
+        [p2p.protocol]
+        type = "gossipsub"
+        "#;
+
+        let config: ConsensusConfig = toml::from_str(toml_content).unwrap();
+
+        assert_eq!(
+            config.p2p.pubsub_max_size_per_topic.proposal_parts,
+            Some(ByteSize::kib(130))
+        );
+        assert_eq!(config.p2p.pubsub_max_size_per_topic.consensus, None);
+        assert_eq!(config.p2p.pubsub_max_size_per_topic.liveness, None);
+    }
+
+    #[test]
+    fn channel_names_toml_defaults_when_missing() {
+        let toml_content = r#"
+        timeout_propose = "3s"
+        timeout_propose_delta = "500ms"
+        timeout_prevote = "1s"
+        timeout_prevote_delta = "500ms"
+        timeout_precommit = "1s"
+        timeout_precommit_delta = "500ms"
+        timeout_rebroadcast = "5s"
+        value_payload = "proposal-and-parts"
+
+        [p2p]
+        listen_addr = "/ip4/0.0.0.0/tcp/0"
+        persistent_peers = []
+        pubsub_max_size = "4 MiB"
+        rpc_max_size = "10 MiB"
+
+        [p2p.protocol]
+        type = "gossipsub"
+        "#;
+
+        let config: ConsensusConfig = toml::from_str(toml_content).unwrap();
+
+        // Should use defaults when channel_names section is missing
+        assert_eq!(config.p2p.channel_names, ChannelNames::default());
+    }
+
+    #[test]
     fn protocol_names_toml_defaults_when_missing() {
         let toml_content = r#"
         timeout_propose = "3s"
@@ -1204,14 +1513,14 @@ mod tests {
         timeout_precommit = "1s"
         timeout_precommit_delta = "500ms"
         timeout_rebroadcast = "5s"
-        value_payload = "parts-only"
-
+        value_payload = "proposal-and-parts"
+        
         [p2p]
         listen_addr = "/ip4/0.0.0.0/tcp/0"
         persistent_peers = []
         pubsub_max_size = "4 MiB"
         rpc_max_size = "10 MiB"
-
+        
         [p2p.protocol]
         type = "gossipsub"
         "#;
@@ -1241,15 +1550,15 @@ mod tests {
         timeout_precommit = "1s"
         timeout_precommit_delta = "500ms"
         timeout_rebroadcast = "5s"
-        value_payload = "parts-only"
-
+        value_payload = "proposal-and-parts"
+        
         [p2p]
         listen_addr = "/ip4/0.0.0.0/tcp/0"
         persistent_peers = []
         persistent_peers_only = true
         pubsub_max_size = "4 MiB"
         rpc_max_size = "10 MiB"
-
+        
         [p2p.protocol]
         type = "gossipsub"
         "#;
@@ -1332,8 +1641,8 @@ mod tests {
                 timeout_precommit = "1s"
                 timeout_precommit_delta = "500ms"
                 timeout_rebroadcast = "5s"
-                value_payload = "parts-only"
-
+                value_payload = "proposal-and-parts"
+                
                 [p2p]
                 listen_addr = "/ip4/0.0.0.0/tcp/0"
                 persistent_peers = []

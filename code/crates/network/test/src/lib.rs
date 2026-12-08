@@ -1,14 +1,33 @@
-use core::fmt;
+use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use libp2p::multiaddr::Protocol;
 use libp2p_identity::PeerId;
 use malachitebft_config::TransportProtocol;
 use malachitebft_metrics::SharedRegistry;
-use malachitebft_network::{spawn, Config, DiscoveryConfig, Keypair, PeerIdExt, ProtocolNames};
+use malachitebft_network::{
+    spawn, Config, DiscoveryConfig, Keypair, Multiaddr, PeerIdExt, ProtocolNames,
+};
 use malachitebft_signing_ed25519::PrivateKey;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokio::time::sleep;
 use tracing::{debug, info};
+
+/// Build a Quic multiaddr on localhost with a `/p2p/<peer_id>` component
+/// (required for persistent peers).
+pub fn quic_multiaddr_with_peer_id(host: &str, port: usize, peer_id: PeerId) -> Multiaddr {
+    TransportProtocol::Quic
+        .multiaddr(host, port)
+        .with(Protocol::P2p(peer_id))
+}
+
+/// Build a TCP multiaddr on localhost with a `/p2p/<peer_id>` component
+/// (required for persistent peers).
+pub fn tcp_multiaddr_with_peer_id(port: usize, peer_id: PeerId) -> Multiaddr {
+    TransportProtocol::Tcp
+        .multiaddr("127.0.0.1", port)
+        .with(Protocol::P2p(peer_id))
+}
 
 //---------------------------------------------------------------------
 // Expected primitives
@@ -153,8 +172,12 @@ impl<const N: usize> Test<N> {
                     .bootstrap_nodes
                     .iter()
                     .map(|j| {
-                        TransportProtocol::Quic
-                            .multiaddr("127.0.0.1", self.consensus_base_port + *j)
+                        let peer_id = self.keypairs[*j].public().to_peer_id();
+                        quic_multiaddr_with_peer_id(
+                            "127.0.0.1",
+                            self.consensus_base_port + *j,
+                            peer_id,
+                        )
                     })
                     .collect(),
                 persistent_peers_only: false,
@@ -166,10 +189,19 @@ impl<const N: usize> Test<N> {
                 channel_names: malachitebft_network::ChannelNames::default(),
                 rpc_max_size: 10 * 1024 * 1024,   // 10 MiB
                 pubsub_max_size: 4 * 1024 * 1024, // 4 MiB
+                pubsub_max_size_per_topic: Default::default(),
+                sync_request_timeout: Duration::from_secs(10),
+                sync_max_request_size: 1024 * 1024,
+                sync_parallel_requests: 5,
                 enable_consensus: true,
                 enable_sync: false,
                 protocol_names: ProtocolNames::default(),
             };
+
+            // All test nodes share 127.0.0.1, so raise the per-IP cap well above
+            // any topology these tests assert on. The dedicated ip_limits test
+            // builds its Config directly and sets its own cap.
+            config.discovery.max_connections_per_ip = usize::MAX;
 
             // Apply custom configuration if provided
             self.nodes[i].customize_config(&mut config);
@@ -242,23 +274,26 @@ impl<const N: usize> Test<N> {
                             }
                         }
                         _ = sleep(Duration::from_secs(1)) => {
-                            handle.shutdown().await.unwrap();
                             break;
                         }
                     }
                 }
 
-                peers
+                (handle, peers)
             });
 
             tasks.push(task);
         }
 
-        let actuals: Vec<Vec<PeerId>> = futures::future::join_all(tasks)
+        let (handles, actuals): (Vec<_>, Vec<Vec<PeerId>>) = futures::future::join_all(tasks)
             .await
             .into_iter()
             .map(|res| res.unwrap())
-            .collect();
+            .unzip();
+
+        for handle in handles {
+            handle.shutdown().await.unwrap();
+        }
 
         let peer_id_to_index = |peer_id: &PeerId| -> usize {
             self.keypairs

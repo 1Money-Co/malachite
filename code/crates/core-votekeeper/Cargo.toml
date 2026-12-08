@@ -14,10 +14,15 @@ all-features = true
 
 [dependencies]
 malachitebft-core-types = { workspace = true }
-
-derive-where = { workspace = true }
-thiserror = { workspace = true, default-features = false }
 tracing = { workspace = true, default-features = false }
 
+derive-where = { workspace = true }
+
+thiserror = { workspace = true, default-features = false }
+
 [dev-dependencies]
-malachitebft-test = { workspace = true }
+bytes = { workspace = true }
+malachitebft-test = { package = "arc-malachitebft-test", path = "../test" }
+
+[lints]
+workspace = true

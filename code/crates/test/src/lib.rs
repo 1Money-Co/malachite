@@ -15,7 +15,6 @@ mod vote;
 
 pub mod byzantine;
 pub mod codec;
-pub mod decided_value;
 pub mod middleware;
 pub mod node;
 pub mod proposer_selector;

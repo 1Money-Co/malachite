@@ -7,16 +7,18 @@ use ractor::{async_trait, Actor, ActorProcessingErr, ActorRef, RpcReplyPort, Spa
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
-use malachitebft_core_types::Context;
+use malachitebft_core_consensus::Input;
+use malachitebft_core_types::{Context, Height};
 use malachitebft_metrics::SharedRegistry;
 use malachitebft_wal as wal;
+
+use crate::node::NodeRef;
 
 mod entry;
 mod iter;
 mod thread;
 
 pub use entry::WalCodec;
-pub use entry::WalEntry;
 pub use entry::{decode_entry, encode_entry};
 pub use iter::log_entries;
 
@@ -45,8 +47,10 @@ where
         path: PathBuf,
         _metrics: SharedRegistry,
         span: tracing::Span,
+        node: NodeRef,
     ) -> Result<WalRef<Ctx>, SpawnErr> {
-        let (actor_ref, _) = Actor::spawn(None, Self::new(span), Args { path, codec }).await?;
+        let (actor_ref, _) =
+            Actor::spawn(None, Self::new(span), Args { path, codec, node }).await?;
         Ok(actor_ref)
     }
 }
@@ -65,9 +69,9 @@ impl std::fmt::Display for WalAhead {
 impl std::error::Error for WalAhead {}
 
 pub enum Msg<Ctx: Context> {
-    StartedHeight(Ctx::Height, WalReply<Vec<io::Result<WalEntry<Ctx>>>>),
+    StartedHeight(Ctx::Height, WalReply<Vec<io::Result<Input<Ctx>>>>),
     Reset(Ctx::Height, WalReply<()>),
-    Append(Ctx::Height, WalEntry<Ctx>, WalReply<()>),
+    Append(Ctx::Height, Input<Ctx>, WalReply<()>),
     Flush(WalReply<()>),
     LivenessProbe(RpcReplyPort<()>),
     Dump,
@@ -76,10 +80,11 @@ pub enum Msg<Ctx: Context> {
 pub struct Args<Codec> {
     pub path: PathBuf,
     pub codec: Codec,
+    pub node: NodeRef,
 }
 
 pub struct State<Ctx: Context> {
-    height: Option<Ctx::Height>,
+    height: Ctx::Height,
     wal_sender: mpsc::Sender<self::thread::WalMsg<Ctx>>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -97,7 +102,7 @@ where
     ) -> Result<(), ActorProcessingErr> {
         match msg {
             Msg::StartedHeight(height, reply_to) => {
-                if state.height == Some(height) {
+                if state.height == height {
                     debug!(%height, "WAL already at height, returning empty entries");
                     reply_to
                         .send(Ok(Vec::new()))
@@ -113,15 +118,16 @@ where
             }
 
             Msg::Append(height, entry, reply_to) => {
-                if Some(height) != state.height {
+                if height != state.height {
                     warn!(
-                        wal.height = ?state.height, entry.height = %height,
-                        "Rejecting WAL append for an unconfirmed height"
+                        wal.height = %state.height, entry.height = %height,
+                        "Refusing append at mismatched height: {entry:?}"
                     );
 
                     reply_to
                         .send(Err(eyre!(
-                            "WAL append requested at unconfirmed height {height}"
+                            "refused append at height {height}: WAL is at height {}",
+                            state.height
                         )))
                         .map_err(|e| eyre!("Failed to send reply: {e}"))?;
                 } else {
@@ -165,7 +171,9 @@ where
             .await?;
 
         let result = rx.await?;
-        state.height = result.is_ok().then_some(height);
+        if result.is_ok() {
+            state.height = height;
+        }
 
         reply_to
             .send(result)
@@ -178,7 +186,7 @@ where
         &self,
         state: &mut State<Ctx>,
         height: Ctx::Height,
-        reply_to: WalReply<Vec<io::Result<WalEntry<Ctx>>>>,
+        reply_to: WalReply<Vec<io::Result<Input<Ctx>>>>,
     ) -> Result<(), ActorProcessingErr> {
         let (tx, rx) = oneshot::channel();
 
@@ -188,7 +196,9 @@ where
             .await?;
 
         let to_replay = rx.await?;
-        state.height = to_replay.is_ok().then_some(height);
+        if to_replay.is_ok() {
+            state.height = height;
+        }
 
         reply_to
             .send(to_replay)
@@ -200,10 +210,9 @@ where
     async fn write_log(
         &self,
         state: &mut State<Ctx>,
-        msg: impl Into<WalEntry<Ctx>>,
+        entry: Input<Ctx>,
         reply_to: WalReply<()>,
     ) -> Result<(), ActorProcessingErr> {
-        let entry = msg.into();
         let (tx, rx) = oneshot::channel();
 
         state
@@ -262,25 +271,29 @@ where
         _myself: WalRef<Ctx>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
+        let Args { path, codec, node } = args;
         let (log, codec) = tokio::task::spawn_blocking(move || {
-            let log = wal::RecoveryLog::open(&args.path, |bytes| {
-                decode_entry::<Ctx, _, _>(&args.codec, io::Cursor::new(bytes)).map(|_| ())
+            let log = wal::RecoveryLog::open(&path, |bytes| {
+                decode_entry::<Ctx, _, _>(&codec, io::Cursor::new(bytes)).map(|_| ())
             })?;
             if let Some(archive) = log.recovered_tail() {
                 warn!(archive = %archive.display(), "Recovered incomplete uncommitted WAL frame");
             }
-            info!("Opened WAL at {}", args.path.display());
-            Ok::<_, io::Error>((log, args.codec))
+            info!("Opened WAL at {}", path.display());
+            Ok::<_, io::Error>((log, codec))
         })
         .await??;
 
         let (tx, rx) = mpsc::channel(100);
 
         // Spawn a system thread to perform blocking WAL operations.
-        let handle = self::thread::spawn(self.span.clone(), log, codec, rx);
+        // It holds a NodeRef to signal a safety failure if it panics —
+        // otherwise the WAL actor would outlive its dead worker and stall
+        // consensus silently.
+        let handle = self::thread::spawn(self.span.clone(), log, codec, rx, node);
 
         Ok(State {
-            height: None,
+            height: Ctx::Height::ZERO,
             wal_sender: tx,
             thread_handle: Some(handle),
         })
@@ -290,7 +303,7 @@ where
         name = "wal",
         parent = &self.span,
         skip_all,
-        fields(height = ?span_height(state.height, &msg)),
+        fields(height = %span_height(state.height, &msg)),
     )]
     async fn handle(
         &self,
@@ -309,7 +322,7 @@ where
         name = "wal.post_stop",
         parent = &self.span,
         skip_all,
-        fields(height = ?state.height),
+        fields(height = %state.height),
     )]
     async fn post_stop(
         &self,
@@ -319,12 +332,10 @@ where
         info!("Shutting down WAL");
 
         let _ = state.wal_sender.send(self::thread::WalMsg::Shutdown).await;
-
         if let Some(handle) = state.thread_handle.take() {
             tokio::task::spawn_blocking(move || handle.join())
-                .await
-                .map_err(|e| eyre!("Failed to join WAL thread task: {e}"))?
-                .map_err(|_| eyre!("WAL thread panicked during shutdown"))?;
+                .await?
+                .map_err(|_| eyre!("WAL worker panicked during shutdown"))?;
         }
 
         Ok(())
@@ -333,9 +344,9 @@ where
 
 /// Use the height we are about to start instead of the current height
 /// for the tracing span of the WAL actor when starting a new height.
-fn span_height<Ctx: Context>(height: Option<Ctx::Height>, msg: &Msg<Ctx>) -> Option<Ctx::Height> {
+fn span_height<Ctx: Context>(height: Ctx::Height, msg: &Msg<Ctx>) -> Ctx::Height {
     if let Msg::StartedHeight(h, _) = msg {
-        Some(*h)
+        *h
     } else {
         height
     }

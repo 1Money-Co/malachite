@@ -9,8 +9,8 @@ use arc_malachitebft_core_consensus::{
     process, Effect, Error, Input, Params, ProposedValue, Resumable, Resume, State,
 };
 use malachitebft_core_types::{
-    CommitCertificate, CommitSignature, Context, NilOrVal, Round, Validity, ValueOrigin,
-    ValuePayload, ValueResponse,
+    CertificateError, Context, ExtendedCommitCertificate, ExtendedCommitSignature, NilOrVal, Round,
+    Validity, ValueOrigin, ValuePayload, ValueResponse, VoteExtensionPolicy, VoteExtensionScope,
 };
 use malachitebft_metrics::Metrics;
 use malachitebft_peer::PeerId;
@@ -44,7 +44,7 @@ fn make_state(validators: &[Validator], my_addr: Address) -> State<TestContext> 
     )
 }
 
-/// Build a valid commit certificate for the given height, round, and value,
+/// Build a valid extended commit certificate for the given height, round, and value,
 /// signed by the given validators/signers.
 fn build_commit_certificate(
     validators: &[Validator],
@@ -52,26 +52,56 @@ fn build_commit_certificate(
     height: Height,
     round: Round,
     value: &Value,
-) -> CommitCertificate<TestContext> {
+) -> ExtendedCommitCertificate<TestContext> {
+    build_commit_certificate_with_extensions(validators, signers, height, round, value, true)
+}
+
+fn build_commit_certificate_with_extensions(
+    validators: &[Validator],
+    signers: &[Ed25519Signer],
+    height: Height,
+    round: Round,
+    value: &Value,
+    include_extensions: bool,
+) -> ExtendedCommitCertificate<TestContext> {
     let ctx = TestContext::new();
     let value_id = value.id();
 
-    let commit_signatures: Vec<_> = validators
+    let signatures: Vec<_> = validators
         .iter()
         .zip(signers.iter())
         .map(|(v, signer)| {
             let vote = ctx.new_precommit(height, round, NilOrVal::Val(value_id), v.address);
-            let signed = block_on(signer.sign_vote(vote)).unwrap();
-            CommitSignature::new(v.address, signed.signature)
+            let signed = block_on(signer.sign_vote(vote))
+                .unwrap()
+                .expect("test signer never refuses");
+            let extension = include_extensions.then(|| {
+                let scope = VoteExtensionScope::new(height, round, value_id, v.address);
+                block_on(signer.sign_vote_extension(scope, Bytes::from_static(b"sync-ext")))
+                    .unwrap()
+            });
+            ExtendedCommitSignature::new(v.address, signed.signature, extension)
         })
         .collect();
 
-    CommitCertificate {
+    ExtendedCommitCertificate {
         height,
         round,
         value_id,
-        commit_signatures,
+        commit_signatures: signatures,
     }
+}
+
+/// Build a commit certificate that intentionally omits vote extensions from
+/// all precommit signatures.
+fn build_commit_certificate_without_extensions(
+    validators: &[Validator],
+    signers: &[Ed25519Signer],
+    height: Height,
+    round: Round,
+    value: &Value,
+) -> ExtendedCommitCertificate<TestContext> {
+    build_commit_certificate_with_extensions(validators, signers, height, round, value, false)
 }
 
 /// Handle the effects emitted by the consensus core during these tests:
@@ -85,6 +115,7 @@ fn build_commit_certificate(
 fn handle_effect_with_default<F>(
     signers: &[Ed25519Signer],
     verify_cert_count: Option<&Cell<u32>>,
+    verify_ext_count: Option<&Cell<u32>>,
     effect: Effect<TestContext>,
     fallback: F,
 ) -> Resume<TestContext>
@@ -113,6 +144,25 @@ where
                 tp,
             ));
             r.resume_with(result)
+        }
+        VerifyExtendedCommitCertificate(cert, validator_set, tp, vote_extension_policy, r) => {
+            if let Some(counter) = verify_cert_count {
+                counter.set(counter.get() + 1);
+            }
+            let result = block_on(signers[0].verify_extended_commit_certificate(
+                &TestContext::new(),
+                &cert,
+                &validator_set,
+                tp,
+                vote_extension_policy,
+            ));
+            r.resume_with(result)
+        }
+        VerifyVoteExtension(_, _, _, _, _, _, r) => {
+            if let Some(counter) = verify_ext_count {
+                counter.set(counter.get() + 1);
+            }
+            r.resume_with(Ok(()))
         }
         other => fallback(other),
     }
@@ -147,6 +197,7 @@ fn sync_decision_path_verifies_commit_certificate_once() {
         Ok(handle_effect_with_default(
             &signers,
             Some(&verify_count),
+            None,
             effect,
             |_| Resume::Continue,
         ))
@@ -154,7 +205,7 @@ fn sync_decision_path_verifies_commit_certificate_once() {
 
     // Step 1: Start height
     run(process!(
-        input: Input::StartHeight(height, vs, false, None),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -207,14 +258,8 @@ fn sync_decision_path_verifies_commit_certificate_once() {
     );
 }
 
-/// When a sync `ValueResponse` is processed and the matching `ProposedValue` is already
-/// known locally (e.g., from WAL replay or via the consensus race), `process_commit_certificate`
-/// drives the state machine to a decision. In that case there is no point in forwarding the
-/// raw value bytes to the host via `Effect::ValidSyncValue` as the host has already accepted
-/// the value through the local proposed-value path. This test asserts that `ValidSyncValue`
-/// is not emitted in that case.
 #[test]
-fn sync_value_response_skips_valid_sync_value_when_already_decided() {
+fn sync_value_response_rejects_missing_extensions_when_policy_is_required() {
     let entries: Vec<(Validator, _)> = make_validators([25, 25, 25, 25]).into();
     let validators: Vec<Validator> = entries.iter().map(|(v, _)| v.clone()).collect();
     let signers: Vec<Ed25519Signer> = entries
@@ -231,23 +276,32 @@ fn sync_value_response_skips_valid_sync_value_when_already_decided() {
     let round = Round::new(0);
     let value = Value::new(42);
 
-    let valid_sync_value_count = Cell::new(0u32);
-    let invalid_sync_value_count = Cell::new(0u32);
+    let verify_count = Cell::new(0u32);
+    let cert_verified_count = Cell::new(0u32);
+    let cert_rejected_count = Cell::new(0u32);
 
     let handle_effect = |effect: Effect<TestContext>| -> Result<Resume<TestContext>, ()> {
         Ok(handle_effect_with_default(
             &signers,
+            Some(&verify_count),
             None,
             effect,
             |effect| {
                 use Effect::*;
                 match effect {
-                    ValidSyncValue(_, _, r) => {
-                        valid_sync_value_count.set(valid_sync_value_count.get() + 1);
+                    CertVerifiedSyncValue(_, _, r) => {
+                        cert_verified_count.set(cert_verified_count.get() + 1);
                         r.resume_with(())
                     }
-                    InvalidSyncValue(_, _, _, r) => {
-                        invalid_sync_value_count.set(invalid_sync_value_count.get() + 1);
+                    CertRejectedSyncValue(_, _, error, r) => {
+                        cert_rejected_count.set(cert_rejected_count.get() + 1);
+                        assert!(matches!(
+                            error,
+                            Error::InvalidCommitCertificate(
+                                _,
+                                CertificateError::MissingVoteExtension(_)
+                            )
+                        ));
                         r.resume_with(())
                     }
                     _ => Resume::Continue,
@@ -257,7 +311,180 @@ fn sync_value_response_skips_valid_sync_value_when_already_decided() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    let certificate =
+        build_commit_certificate_without_extensions(&validators, &signers, height, round, &value);
+    let value_response =
+        ValueResponse::new(PeerId::random(), Bytes::from("value-bytes"), certificate);
+
+    run(process!(
+        input: Input::SyncValueResponse(value_response),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    assert_eq!(
+        verify_count.get(),
+        1,
+        "sync certificate verification should run once before rejection"
+    );
+    assert_eq!(
+        cert_verified_count.get(),
+        0,
+        "invalid sync certificate must not be forwarded as verified"
+    );
+    assert_eq!(
+        cert_rejected_count.get(),
+        1,
+        "missing vote extensions under Required must reject the synced value"
+    );
+}
+
+#[test]
+fn sync_value_response_rejects_present_extensions_when_policy_is_disabled() {
+    let entries: Vec<(Validator, _)> = make_validators([25, 25, 25, 25]).into();
+    let validators: Vec<Validator> = entries.iter().map(|(v, _)| v.clone()).collect();
+    let signers: Vec<Ed25519Signer> = entries
+        .into_iter()
+        .map(|(_, pk)| Ed25519Signer::new(pk))
+        .collect();
+
+    let my_addr = validators[0].address;
+    let mut state = make_state(&validators, my_addr);
+    let metrics = Metrics::new();
+    let vs = ValidatorSet::new(validators.clone());
+
+    let height = Height::new(1);
+    let round = Round::new(0);
+    let value = Value::new(42);
+
+    let verify_count = Cell::new(0u32);
+    let cert_verified_count = Cell::new(0u32);
+    let cert_rejected_count = Cell::new(0u32);
+
+    let handle_effect = |effect: Effect<TestContext>| -> Result<Resume<TestContext>, ()> {
+        Ok(handle_effect_with_default(
+            &signers,
+            Some(&verify_count),
+            None,
+            effect,
+            |effect| {
+                use Effect::*;
+                match effect {
+                    CertVerifiedSyncValue(_, _, r) => {
+                        cert_verified_count.set(cert_verified_count.get() + 1);
+                        r.resume_with(())
+                    }
+                    CertRejectedSyncValue(_, _, error, r) => {
+                        cert_rejected_count.set(cert_rejected_count.get() + 1);
+                        assert!(matches!(
+                            error,
+                            Error::InvalidCommitCertificate(
+                                _,
+                                CertificateError::UnexpectedVoteExtension(_)
+                            )
+                        ));
+                        r.resume_with(())
+                    }
+                    _ => Resume::Continue,
+                }
+            },
+        ))
+    };
+
+    run(process!(
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Disabled),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    let certificate = build_commit_certificate(&validators, &signers, height, round, &value);
+    let value_response =
+        ValueResponse::new(PeerId::random(), Bytes::from("value-bytes"), certificate);
+
+    run(process!(
+        input: Input::SyncValueResponse(value_response),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    assert_eq!(
+        verify_count.get(),
+        1,
+        "sync certificate verification should run once before rejection"
+    );
+    assert_eq!(
+        cert_verified_count.get(),
+        0,
+        "certificate with disabled extensions must not be forwarded as verified"
+    );
+    assert_eq!(
+        cert_rejected_count.get(),
+        1,
+        "present vote extensions under Disabled must reject the synced value"
+    );
+}
+
+/// When a sync `ValueResponse` is processed and the matching `ProposedValue` is already
+/// known locally (e.g., from WAL replay or via the consensus race), `process_commit_certificate`
+/// drives the state machine to a decision. In that case there is no point in forwarding the
+/// raw value bytes to the host via `Effect::CertVerifiedSyncValue` as the host has already accepted
+/// the value through the local proposed-value path. This test asserts that `CertVerifiedSyncValue`
+/// is not emitted in that case.
+#[test]
+fn sync_value_response_skips_cert_verified_sync_value_when_already_decided() {
+    let entries: Vec<(Validator, _)> = make_validators([25, 25, 25, 25]).into();
+    let validators: Vec<Validator> = entries.iter().map(|(v, _)| v.clone()).collect();
+    let signers: Vec<Ed25519Signer> = entries
+        .into_iter()
+        .map(|(_, pk)| Ed25519Signer::new(pk))
+        .collect();
+
+    let my_addr = validators[0].address;
+    let mut state = make_state(&validators, my_addr);
+    let metrics = Metrics::new();
+    let vs = ValidatorSet::new(validators.clone());
+
+    let height = Height::new(1);
+    let round = Round::new(0);
+    let value = Value::new(42);
+
+    let cert_verified_count = Cell::new(0u32);
+    let cert_rejected_count = Cell::new(0u32);
+
+    let handle_effect = |effect: Effect<TestContext>| -> Result<Resume<TestContext>, ()> {
+        Ok(handle_effect_with_default(
+            &signers,
+            None,
+            None,
+            effect,
+            |effect| {
+                use Effect::*;
+                match effect {
+                    CertVerifiedSyncValue(_, _, r) => {
+                        cert_verified_count.set(cert_verified_count.get() + 1);
+                        r.resume_with(())
+                    }
+                    CertRejectedSyncValue(_, _, _, r) => {
+                        cert_rejected_count.set(cert_rejected_count.get() + 1);
+                        r.resume_with(())
+                    }
+                    _ => Resume::Continue,
+                }
+            },
+        ))
+    };
+
+    run(process!(
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -283,7 +510,7 @@ fn sync_value_response_skips_valid_sync_value_when_already_decided() {
 
     // Step 2: The sync value response arrives with the matching certificate.
     // Since the value is already stored, `process_commit_certificate` should drive
-    // the state machine straight to a decision, and `ValidSyncValue` must be skipped.
+    // the state machine straight to a decision, and `CertVerifiedSyncValue` must be skipped.
     let certificate = build_commit_certificate(&validators, &signers, height, round, &value);
     let value_response =
         ValueResponse::new(PeerId::random(), Bytes::from("value-bytes"), certificate);
@@ -296,22 +523,22 @@ fn sync_value_response_skips_valid_sync_value_when_already_decided() {
     ));
 
     assert_eq!(
-        valid_sync_value_count.get(),
+        cert_verified_count.get(),
         0,
-        "ValidSyncValue must not be emitted when the certificate processing already decided"
+        "CertVerifiedSyncValue must not be emitted when the certificate processing already decided"
     );
     assert_eq!(
-        invalid_sync_value_count.get(),
+        cert_rejected_count.get(),
         0,
-        "InvalidSyncValue must not be emitted on a successful sync decision"
+        "CertRejectedSyncValue must not be emitted on a successful sync decision"
     );
 }
 
 /// Sanity-check the inverse: when no matching `ProposedValue` is stored locally,
-/// `process_commit_certificate` cannot reach a decision on its own and `ValidSyncValue`
+/// `process_commit_certificate` cannot reach a decision on its own and `CertVerifiedSyncValue`
 /// must still be emitted so the host can decode the value bytes.
 #[test]
-fn sync_value_response_emits_valid_sync_value_when_not_decided() {
+fn sync_value_response_emits_cert_verified_sync_value_when_not_decided() {
     let entries: Vec<(Validator, _)> = make_validators([25, 25, 25, 25]).into();
     let validators: Vec<Validator> = entries.iter().map(|(v, _)| v.clone()).collect();
     let signers: Vec<Ed25519Signer> = entries
@@ -328,18 +555,19 @@ fn sync_value_response_emits_valid_sync_value_when_not_decided() {
     let round = Round::new(0);
     let value = Value::new(42);
 
-    let valid_sync_value_count = Cell::new(0u32);
+    let cert_verified_count = Cell::new(0u32);
 
     let handle_effect = |effect: Effect<TestContext>| -> Result<Resume<TestContext>, ()> {
         Ok(handle_effect_with_default(
             &signers,
             None,
+            None,
             effect,
             |effect| {
                 use Effect::*;
                 match effect {
-                    ValidSyncValue(_, _, r) => {
-                        valid_sync_value_count.set(valid_sync_value_count.get() + 1);
+                    CertVerifiedSyncValue(_, _, r) => {
+                        cert_verified_count.set(cert_verified_count.get() + 1);
                         r.resume_with(())
                     }
                     _ => Resume::Continue,
@@ -349,7 +577,7 @@ fn sync_value_response_emits_valid_sync_value_when_not_decided() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -367,101 +595,253 @@ fn sync_value_response_emits_valid_sync_value_when_not_decided() {
     ));
 
     assert_eq!(
-        valid_sync_value_count.get(),
+        cert_verified_count.get(),
         1,
-        "ValidSyncValue must be emitted when no decision was reached during certificate processing"
+        "CertVerifiedSyncValue must be emitted when no decision was reached during certificate processing"
     );
 }
 
+/// The extensions on a synced certificate are checked by the handler of the
+/// certificate verification effect, which holds all of them at once. The sync
+/// path must therefore not also emit a per-extension effect.
 #[test]
-fn sync_decides_and_finalizes_after_replay_of_an_invalid_earlier_round_value() {
-    let (validators, signers): (Vec<_>, Vec<_>) = make_validators([25, 25, 25, 25])
+fn sync_value_response_delegates_extension_checks_to_the_certificate_effect() {
+    let entries: Vec<(Validator, _)> = make_validators([25, 25, 25, 25]).into();
+    let validators: Vec<Validator> = entries.iter().map(|(v, _)| v.clone()).collect();
+    let signers: Vec<Ed25519Signer> = entries
         .into_iter()
-        .map(|(validator, key)| (validator, Ed25519Signer::new(key)))
-        .unzip();
-    let address = validators[0].address;
-    let mut state = make_state(&validators, address);
-    let metrics = Metrics::new();
-    let height = Height::new(1);
-    let commit_round = Round::new(1);
-    let value = Value::new(42);
-    let certificate = build_commit_certificate(&validators, &signers, height, commit_round, &value);
-    let replayed = ProposedValue {
-        height,
-        round: Round::new(0),
-        valid_round: Round::Nil,
-        proposer: address,
-        value,
-        validity: Validity::Invalid,
-    };
-    let response = ValueResponse::new(PeerId::random(), Bytes::from("value-bytes"), certificate);
+        .map(|(_, pk)| Ed25519Signer::new(pk))
+        .collect();
 
-    let verify_count = Cell::new(0);
-    let mut sync_value_forwarded = false;
-    let mut effects = Vec::new();
-    let mut handle_effect = |effect| -> Result<Resume<TestContext>, ()> {
+    let my_addr = validators[0].address;
+    let mut state = make_state(&validators, my_addr);
+    let metrics = Metrics::new();
+    let vs = ValidatorSet::new(validators.clone());
+
+    let height = Height::new(1);
+    let round = Round::new(0);
+    let value = Value::new(42);
+
+    let verify_cert_count = Cell::new(0u32);
+    let verify_ext_count = Cell::new(0u32);
+    let cert_verified_count = Cell::new(0u32);
+
+    let handle_effect = |effect: Effect<TestContext>| -> Result<Resume<TestContext>, ()> {
         Ok(handle_effect_with_default(
             &signers,
-            Some(&verify_count),
+            Some(&verify_cert_count),
+            Some(&verify_ext_count),
             effect,
-            |effect| match effect {
-                Effect::ValidSyncValue(_, _, resume) => {
-                    sync_value_forwarded = true;
-                    resume.resume_with(())
+            |effect| {
+                use Effect::*;
+                match effect {
+                    CertVerifiedSyncValue(_, _, r) => {
+                        cert_verified_count.set(cert_verified_count.get() + 1);
+                        r.resume_with(())
+                    }
+                    _ => Resume::Continue,
                 }
-                Effect::Decide(certificate, _, resume) => {
-                    effects.push((
-                        "decide",
-                        certificate.height,
-                        certificate.round,
-                        certificate.value_id,
-                    ));
-                    resume.resume_with(())
-                }
-                Effect::Finalize(certificate, _, _, resume) => {
-                    effects.push((
-                        "finalize",
-                        certificate.height,
-                        certificate.round,
-                        certificate.value_id,
-                    ));
-                    resume.resume_with(())
-                }
-                _ => Resume::Continue,
             },
         ))
     };
 
-    for input in [
-        Input::StartHeight(height, ValidatorSet::new(validators), false, None),
-        // The engine replays a WAL proposed-value record as a consensus-origin input.
-        Input::ProposedValue(replayed.clone(), ValueOrigin::Consensus),
-        Input::SyncValueResponse(response),
-        Input::ProposedValue(
-            ProposedValue {
-                round: commit_round,
-                validity: Validity::Valid,
-                ..replayed
-            },
-            ValueOrigin::Sync,
-        ),
-    ] {
-        let result: Result<(), Error<TestContext>> = process!(
-            input: input,
-            state: &mut state,
-            metrics: &metrics,
-            with: effect => handle_effect(effect)
-        );
-        result.unwrap();
-    }
+    run(process!(
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
 
-    assert_eq!(verify_count.get(), 1);
-    assert!(sync_value_forwarded);
+    let certificate = build_commit_certificate(&validators, &signers, height, round, &value);
+    let value_response =
+        ValueResponse::new(PeerId::random(), Bytes::from("value-bytes"), certificate);
+
+    run(process!(
+        input: Input::SyncValueResponse(value_response),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
     assert_eq!(
-        effects,
-        [
-            ("decide", height, commit_round, Value::new(42).id()),
-            ("finalize", height, commit_round, Value::new(42).id()),
-        ],
+        verify_cert_count.get(),
+        1,
+        "the whole certificate, extensions included, must be verified in one effect"
+    );
+    assert_eq!(
+        verify_ext_count.get(),
+        0,
+        "a synced extension must not also be handed over one at a time"
+    );
+    assert_eq!(
+        cert_verified_count.get(),
+        1,
+        "a certificate the application accepts must still be forwarded as verified"
+    );
+}
+
+#[test]
+fn sync_value_response_rejects_when_application_rejects_an_extension() {
+    let entries: Vec<(Validator, _)> = make_validators([25, 25, 25, 25]).into();
+    let validators: Vec<Validator> = entries.iter().map(|(v, _)| v.clone()).collect();
+    let signers: Vec<Ed25519Signer> = entries
+        .into_iter()
+        .map(|(_, pk)| Ed25519Signer::new(pk))
+        .collect();
+
+    let my_addr = validators[0].address;
+    let rejected_validator = validators[1].address;
+    let mut state = make_state(&validators, my_addr);
+    let metrics = Metrics::new();
+    let vs = ValidatorSet::new(validators.clone());
+
+    let height = Height::new(1);
+    let round = Round::new(0);
+    let value = Value::new(42);
+
+    let cert_verified_count = Cell::new(0u32);
+    let cert_rejected_count = Cell::new(0u32);
+
+    let handle_effect = |effect: Effect<TestContext>| -> Result<Resume<TestContext>, ()> {
+        use Effect::*;
+        Ok(match effect {
+            VerifyExtendedCommitCertificate(_, _, _, _, r) => r.resume_with(Err(
+                CertificateError::InvalidVoteExtension(rejected_validator),
+            )),
+            other => {
+                handle_effect_with_default(&signers, None, None, other, |effect| match effect {
+                    CertVerifiedSyncValue(_, _, r) => {
+                        cert_verified_count.set(cert_verified_count.get() + 1);
+                        r.resume_with(())
+                    }
+                    CertRejectedSyncValue(_, _, error, r) => {
+                        cert_rejected_count.set(cert_rejected_count.get() + 1);
+
+                        let Error::InvalidCommitCertificate(_, cert_error) = &error else {
+                            panic!("expected an invalid commit certificate, got {error:?}");
+                        };
+
+                        assert!(
+                            matches!(
+                                cert_error,
+                                CertificateError::InvalidVoteExtension(address)
+                                    if *address == rejected_validator
+                            ),
+                            "the rejection must name the validator it came from, got {cert_error:?}"
+                        );
+
+                        r.resume_with(())
+                    }
+                    _ => Resume::Continue,
+                })
+            }
+        })
+    };
+
+    run(process!(
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    let certificate = build_commit_certificate(&validators, &signers, height, round, &value);
+    let value_response =
+        ValueResponse::new(PeerId::random(), Bytes::from("value-bytes"), certificate);
+
+    run(process!(
+        input: Input::SyncValueResponse(value_response),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    assert_eq!(
+        cert_verified_count.get(),
+        0,
+        "an application-rejected extension must not forward the synced value"
+    );
+    assert_eq!(
+        cert_rejected_count.get(),
+        1,
+        "an application-rejected extension must fault the serving peer"
+    );
+    assert!(
+        state
+            .driver
+            .commit_certificate(round, &value.id())
+            .is_none(),
+        "the rejected certificate must not be stored"
+    );
+}
+
+#[test]
+fn sync_value_response_skips_application_check_when_disabled_and_bare() {
+    let entries: Vec<(Validator, _)> = make_validators([25, 25, 25, 25]).into();
+    let validators: Vec<Validator> = entries.iter().map(|(v, _)| v.clone()).collect();
+    let signers: Vec<Ed25519Signer> = entries
+        .into_iter()
+        .map(|(_, pk)| Ed25519Signer::new(pk))
+        .collect();
+
+    let my_addr = validators[0].address;
+    let mut state = make_state(&validators, my_addr);
+    let metrics = Metrics::new();
+    let vs = ValidatorSet::new(validators.clone());
+
+    let height = Height::new(1);
+    let round = Round::new(0);
+    let value = Value::new(42);
+
+    let verify_ext_count = Cell::new(0u32);
+    let cert_verified_count = Cell::new(0u32);
+
+    let handle_effect = |effect: Effect<TestContext>| -> Result<Resume<TestContext>, ()> {
+        Ok(handle_effect_with_default(
+            &signers,
+            None,
+            Some(&verify_ext_count),
+            effect,
+            |effect| {
+                use Effect::*;
+                match effect {
+                    CertVerifiedSyncValue(_, _, r) => {
+                        cert_verified_count.set(cert_verified_count.get() + 1);
+                        r.resume_with(())
+                    }
+                    _ => Resume::Continue,
+                }
+            },
+        ))
+    };
+
+    run(process!(
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Disabled),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    let certificate =
+        build_commit_certificate_without_extensions(&validators, &signers, height, round, &value);
+    let value_response =
+        ValueResponse::new(PeerId::random(), Bytes::from("value-bytes"), certificate);
+
+    run(process!(
+        input: Input::SyncValueResponse(value_response),
+        state: &mut state,
+        metrics: &metrics,
+        with: effect => handle_effect(effect)
+    ));
+
+    assert_eq!(
+        verify_ext_count.get(),
+        0,
+        "a Disabled-height certificate with no extensions must not ask the application"
+    );
+    assert_eq!(
+        cert_verified_count.get(),
+        1,
+        "a valid Disabled-height certificate must still be forwarded as verified"
     );
 }

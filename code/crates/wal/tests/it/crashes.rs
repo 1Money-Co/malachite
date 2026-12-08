@@ -333,3 +333,28 @@ fn concurrent_crash_recovery() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn phase3_corrupt_replay_preserves_wal() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("consensus.wal");
+    let mut log = FileLog::open(&path)?;
+    log.reset(99)?;
+    log.append(b"retained signing history")?;
+    log.flush()?;
+    drop(log);
+
+    let mut file = OpenOptions::new().append(true).open(&path)?;
+    file.write_all(&[0; 4])?;
+    file.sync_all()?;
+    drop(file);
+    let before = std::fs::read(&path)?;
+
+    for _ in 0..2 {
+        let error = FileLog::open(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read(&path)?, before);
+    }
+
+    Ok(())
+}

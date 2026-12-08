@@ -9,19 +9,23 @@ use tokio::sync::oneshot;
 use tracing::error;
 
 use malachitebft_app::consensus::Role;
-use malachitebft_app::consensus::VoteExtensionError;
+use malachitebft_app::consensus::VoteExtensionVerdicts;
 use malachitebft_app::types::core::ValueOrigin;
 use malachitebft_app::types::MisbehaviorEvidence;
 use malachitebft_engine::consensus::state_dump::StateDump;
 use malachitebft_engine::consensus::Msg as ConsensusActorMsg;
-use malachitebft_engine::host::{HeightParams, Next};
+use malachitebft_engine::host::{HeightParams, SyncedValueOutcome};
 use malachitebft_engine::network::Msg as NetworkActorMsg;
 use malachitebft_engine::network::{
     Multiaddr, NetworkStateDump, PersistentPeerError, PersistentPeersOp,
 };
+use malachitebft_engine::sync::PeerTip;
 use malachitebft_engine::util::events::TxEvent;
+use malachitebft_engine::util::value_admission::ValueAdmissionReader;
 
-use crate::app::types::core::{CommitCertificate, Context, Round, ValueId, VoteExtensions};
+use crate::app::types::core::{
+    CommitCertificate, Context, Round, ValueId, VoteExtensionPolicy, VoteExtensions,
+};
 use crate::app::types::streaming::StreamMessage;
 use crate::app::types::sync::RawDecidedValue;
 use crate::app::types::{LocallyProposedValue, PeerId, ProposedValue};
@@ -198,6 +202,40 @@ impl NetworkRequest {
     }
 }
 
+/// Requests the application can send to the sync actor via the `sync_requests`
+/// channel in [`Channels`]. Responses are delivered on the channel carried in
+/// each variant.
+pub enum SyncRequest<Ctx: Context> {
+    /// Pre-consensus tip probe: for every peer, fetch the (unverified) decided
+    /// value at that peer's advertised tip and resolve it to a block hash. See
+    /// [`SyncRequest::probe_peer_tips`].
+    ProbePeerTips {
+        reply: oneshot::Sender<Vec<PeerTip<Ctx>>>,
+    },
+}
+
+impl<Ctx: Context> SyncRequest<Ctx> {
+    /// Probe every peer for the block hash at its advertised tip.
+    ///
+    /// Fires one request per peer concurrently and waits for all to resolve
+    /// (response / failure / per-request timeout), returning the collected
+    /// `(peer, height, value_id)` entries; peers that don't answer are omitted.
+    ///
+    /// The `value_id`s are **unverified**: the caller corroborates across peers
+    /// and verifies the certificate before trusting any hash.
+    pub async fn probe_peer_tips(
+        tx_request: &mpsc::Sender<SyncRequest<Ctx>>,
+    ) -> Result<Vec<PeerTip<Ctx>>, ConsensusRequestError> {
+        let (tx, rx) = oneshot::channel();
+
+        tx_request
+            .try_send(Self::ProbePeerTips { reply: tx })
+            .inspect_err(|e| error!("Failed to send ProbePeerTips request to sync: {e}"))?;
+
+        Ok(rx.await?)
+    }
+}
+
 /// Channels created for application consumption
 pub struct Channels<Ctx: Context> {
     /// Channel for receiving messages from consensus
@@ -210,6 +248,21 @@ pub struct Channels<Ctx: Context> {
     pub requests: mpsc::Sender<ConsensusRequest<Ctx>>,
     /// Channel for sending requests to the network
     pub net_requests: mpsc::Sender<NetworkRequest>,
+    /// Channel for sending requests to the sync actor (e.g. the pre-consensus
+    /// tip probe [`SyncRequest::probe_peer_tips`]).
+    ///
+    /// `None` only when value sync is disabled. A custom sync actor still
+    /// receives this channel.
+    pub sync_requests: Option<mpsc::Sender<SyncRequest<Ctx>>>,
+    /// What consensus would keep at the per-round cap. Take a
+    /// [`snapshot`](ValueAdmissionReader::snapshot) and call
+    /// [`admit`](malachitebft_app::consensus::ValueAdmission::admit) on it before validating or
+    /// storing a value; reading never waits on consensus.
+    ///
+    /// The snapshot can lag behind consensus, so `admit` the values already held for the height
+    /// first. While handling [`AppMsg::StartedRound`] it is the round's snapshot; until consensus
+    /// is running it admits every value.
+    pub value_admission: ValueAdmissionReader<Ctx>,
 }
 
 /// Messages sent from consensus to the application.
@@ -218,13 +271,19 @@ pub enum AppMsg<Ctx: Context> {
     /// Notifies the application that consensus is ready.
     ///
     /// The application MUST reply with a message to instruct
-    /// consensus to start at a given height.
+    /// consensus to start at a given height: the height after the last one it
+    /// committed.
     ConsensusReady {
         /// Channel for sending back the height to start and the associated parameters.
         reply: Reply<(Ctx::Height, HeightParams<Ctx>)>,
     },
 
     /// Notifies the application that a new consensus round has begun.
+    ///
+    /// Consensus handles no other message until the application replies, and right before
+    /// sending this it publishes the round's snapshot on [`Channels::value_admission`]. Check
+    /// values the application validates here, such as values assembled from proposal parts that
+    /// arrived before the round started, against that snapshot first.
     StartedRound {
         /// Current consensus height
         height: Ctx::Height,
@@ -262,28 +321,47 @@ pub enum AppMsg<Ctx: Context> {
     /// The application then returns a blob of data called a vote extension.
     /// This data is opaque to the consensus algorithm but can contain application-specific information.
     /// The proposer of the next block will receive all vote extensions along with the commit certificate.
+    ///
     ExtendVote {
         height: Ctx::Height,
         round: Round,
         value_id: ValueId<Ctx>,
+        /// Whether this height requires a vote extension.
+        vote_extension_policy: VoteExtensionPolicy,
+        /// The vote extension to attach.
+        /// Must be `Some` when `vote_extension_policy` is [`VoteExtensionPolicy::Required`].
         reply: Reply<Option<Ctx::Extension>>,
     },
 
-    /// Verify a vote extension
+    /// Verify a batch of vote extensions, all for the same height, round and
+    /// value.
     ///
-    /// If the vote extension is deemed invalid, the vote it was part of
-    /// will be discarded altogether.
-    VerifyVoteExtension {
-        /// The height for which the vote is.
+    /// A live precommit carries a single extension; a synced commit certificate
+    /// carries one per validator that signed it. Both arrive here, so the
+    /// application applies one rule to both and cannot accept on one path what
+    /// it rejects on the other.
+    ///
+    /// Each extension's signature has already been verified against the
+    /// validator's public key. What is asked here is whether the contents are
+    /// acceptable.
+    ///
+    /// A rejected extension discards the vote it was part of, or rejects the
+    /// certificate that carried it. A reply that does not line up with the
+    /// request is not applied: the live vote is dropped, and a synced
+    /// certificate is left unstored so the height is requested again without
+    /// treating the peer as faulty.
+    VerifyVoteExtensions {
+        /// The height for which the votes are.
         height: Ctx::Height,
-        /// The round for which the vote is.
+        /// The round for which the votes are.
         round: Round,
-        /// The ID of the value that the vote extension is for.
+        /// The ID of the value that the vote extensions are for.
         value_id: ValueId<Ctx>,
-        /// The vote extension to verify.
-        extension: Ctx::Extension,
-        /// Use this channel to send the result of the verification.
-        reply: Reply<Result<(), VoteExtensionError>>,
+        /// The vote extensions to verify, by the validator that produced each.
+        extensions: Vec<(Ctx::Address, Ctx::Extension)>,
+        /// Use this channel to send one result per extension, each carrying the
+        /// address it answers for, in the order the extensions were given.
+        reply: Reply<VoteExtensionVerdicts<Ctx>>,
     },
 
     /// Requests the application to re-stream a proposal that it has already seen.
@@ -307,6 +385,12 @@ pub enum AppMsg<Ctx: Context> {
     /// Requests the earliest height available in the history maintained by the application.
     ///
     /// The application MUST respond with its earliest available height.
+    ///
+    /// ## Concurrency
+    /// Value sync sends this request for each status broadcast. It can send a new request
+    /// before the application answers the previous one. When value sync stops waiting for a
+    /// request after its timeout, `reply` closes. The application can check this with
+    /// `reply.is_closed()` or `reply.closed()` and stop the lookup.
     GetHistoryMinHeight { reply: Reply<Ctx::Height> },
 
     /// Notifies the application that consensus has received a proposal part over the network.
@@ -314,8 +398,16 @@ pub enum AppMsg<Ctx: Context> {
     /// If this part completes the full proposal, the application MUST respond
     /// with the complete proposed value. Otherwise, it MUST respond with `None`.
     ReceivedProposalPart {
-        /// Peer whom the proposal part was received from
+        /// Peer that delivered this part (the neighbor that sent the frame).
+        ///
+        /// Use this for per-peer resource limits. Do not use it to group parts
+        /// of a multi-part stream: those parts can arrive through different
+        /// neighbors.
         from: PeerId,
+        /// Publisher declared in the message, when the transport provides one.
+        /// The parts of one proposal share it whichever peer relays each part,
+        /// so it is the key to group a multi-part stream on.
+        published_by: Option<PeerId>,
         /// Received proposal part, together with its stream metadata
         part: StreamMessage<Ctx::ProposalPart>,
         /// Channel for returning the complete value if the proposal is now complete
@@ -327,7 +419,12 @@ pub enum AppMsg<Ctx: Context> {
     /// This message includes a commit certificate containing the ID of
     /// the value that was decided on, the height and round at which it was decided,
     /// and the aggregated signatures of the validators that committed to it.
-    /// It also includes to the vote extensions received for that height.
+    ///
+    /// `extensions` are the vote extensions on the vote keeper's precommits for the
+    /// decided value **at emit time**. Under `VoteExtensionPolicy::Required` that set
+    /// matches the committers. Late gossip during a finalization window may enlarge
+    /// the set on [`AppMsg::Finalized`]; Sync / no `target_time` / already-overrun
+    /// keep this Decided-time snapshot.
     ///
     /// The application MUST commit the decision and then reply to
     /// acknowledge that the commit is complete. The sync actor will only be notified
@@ -336,7 +433,7 @@ pub enum AppMsg<Ctx: Context> {
         /// The certificate for the decided value
         certificate: CommitCertificate<Ctx>,
 
-        /// The vote extensions received for that height
+        /// Vote extensions on the deciding precommits at emit time
         extensions: VoteExtensions<Ctx>,
 
         /// Channel for acknowledging that the decision has been committed.
@@ -348,26 +445,28 @@ pub enum AppMsg<Ctx: Context> {
     /// This message is sent when the target time for the height has been reached,
     /// which may include a delay between `Decided` and `Finalized` messages.
     /// During this delay, additional precommits may have been collected. The certificate may contain more
-    /// signatures than the one sent in the previous Decided message.
+    /// signatures than the one sent in the previous Decided message, and late gossip
+    /// precommits may also enlarge `extensions` relative to [`AppMsg::Decided`].
     ///
-    /// In response to this message, the application MUST send a [`Next`]
-    /// message back to consensus, instructing it to either start the next height if
-    /// the application was able to commit the decided value, or to restart the current height
-    /// otherwise.
+    /// In response to this message, the application MUST reply with the
+    /// parameters of the next height once it has durably committed the decided
+    /// value. Consensus then starts the height after the finalized one.
+    /// If the application cannot commit the value, it should halt instead of
+    /// replying.
     ///
     /// If the application does not reply, consensus will stall.
     Finalized {
         /// The certificate with extended signatures collected during finalization period
         certificate: CommitCertificate<Ctx>,
 
-        /// The vote extensions received for that height (including additional ones)
+        /// Vote extensions at finalize time (may include late gossip upgrades)
         extensions: VoteExtensions<Ctx>,
 
         /// Misbehavior evidence observed since last decide
         evidence: MisbehaviorEvidence<Ctx>,
 
-        /// Channel for instructing consensus to start the next height, if desired
-        reply: Reply<Next<Ctx>>,
+        /// Channel for sending the parameters of the next height
+        reply: Reply<HeightParams<Ctx>>,
     },
 
     /// Requests a range of previously decided values from the application's storage.
@@ -377,6 +476,19 @@ pub enum AppMsg<Ctx: Context> {
     /// ## Important
     /// The range is NOT checked for validity by consensus. It is the application's responsibility
     /// to ensure that the the range is within valid bounds.
+    ///
+    /// ## Concurrency
+    /// Value sync can send a new request before the application answers the previous one.
+    /// The `max_concurrent_inbound_requests` setting limits only the requests that value sync
+    /// still waits for. When value sync stops waiting for a request after its timeout, `reply`
+    /// closes. The application can check this with `reply.is_closed()` or `reply.closed()` and
+    /// stop the read. Value sync can also stop waiting before the timeout, for example when it
+    /// evicts the request. In that case, `reply` stays open until the timeout. The application
+    /// MUST limit the number of reads that it runs at the same time.
+    ///
+    /// The application can also receive other messages, for example [`AppMsg::Decided`] and
+    /// [`AppMsg::Finalized`], before it answers. As a result, the history can change during
+    /// the read, for example when the application prunes it.
     GetDecidedValues {
         /// Range of decided values to retrieve
         range: RangeInclusive<Ctx::Height>,
@@ -387,8 +499,17 @@ pub enum AppMsg<Ctx: Context> {
     /// Notifies the application that a value has been synced from the network.
     /// This may happen when the node is catching up with the network.
     ///
-    /// If a value can be decoded from the bytes provided, then the application MUST reply
-    /// to this message with the decoded value. Otherwise, it MUST reply with `None`.
+    /// The application MUST reply with a [`SyncedValueOutcome`] stating how the
+    /// value was processed: [`Verdict`](SyncedValueOutcome::Verdict) with the
+    /// decoded value, [`PeerFault`](SyncedValueOutcome::PeerFault) for a
+    /// peer-attributable fault (e.g. undecodable bytes), or
+    /// [`LocalTransientError`](SyncedValueOutcome::LocalTransientError) for a
+    /// local/transient failure on our side.
+    ///
+    /// An application that derives an id from `value_bytes` differing from
+    /// `certificate_value_id` was served bytes the certificate does not cover,
+    /// which is a peer-attributable fault. Only the application can decode the
+    /// bytes, so only it can make that comparison before answering.
     ProcessSyncedValue {
         /// Height of the synced value
         height: Ctx::Height,
@@ -398,9 +519,10 @@ pub enum AppMsg<Ctx: Context> {
         proposer: Ctx::Address,
         /// Raw encoded value data
         value_bytes: Bytes,
-        /// Channel for sending back the proposed value, if successfully decoded
-        /// or `None` if the value could not be decoded
-        reply: Reply<Option<ProposedValue<Ctx>>>,
+        /// Id of the value covered by the commit certificate
+        certificate_value_id: ValueId<Ctx>,
+        /// Channel for sending back how the synced value was processed.
+        reply: Reply<SyncedValueOutcome<Ctx>>,
     },
 }
 
@@ -409,9 +531,6 @@ pub enum AppMsg<Ctx: Context> {
 pub enum ConsensusMsg<Ctx: Context> {
     /// Instructs consensus to start a new height with the provided parameters.
     StartHeight(Ctx::Height, HeightParams<Ctx>),
-
-    /// Instructs consensus to restart at a given height with the provided parameters.
-    RestartHeight(Ctx::Height, HeightParams<Ctx>),
 
     /// Previousuly received value proposed by a validator
     ReceivedProposedValue(ProposedValue<Ctx>, ValueOrigin),
@@ -425,9 +544,6 @@ impl<Ctx: Context> From<ConsensusMsg<Ctx>> for ConsensusActorMsg<Ctx> {
             }
             ConsensusMsg::ReceivedProposedValue(value, origin) => {
                 ConsensusActorMsg::ReceivedProposedValue(value, origin)
-            }
-            ConsensusMsg::RestartHeight(height, updates) => {
-                ConsensusActorMsg::RestartHeight(height, updates)
             }
         }
     }

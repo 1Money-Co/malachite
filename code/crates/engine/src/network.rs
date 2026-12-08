@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 
 use async_trait::async_trait;
@@ -107,12 +107,15 @@ pub enum NetworkEvent<Ctx: Context> {
 
     PeerConnected(PeerId),
     PeerDisconnected(PeerId),
-    PeerSyncSubscribed(PeerId),
+
+    PeerSubscribed(PeerId, Channel),
 
     Vote(PeerId, SignedVote<Ctx>),
 
     Proposal(PeerId, SignedProposal<Ctx>),
-    ProposalPart(PeerId, StreamMessage<Ctx::ProposalPart>),
+    /// A proposal part, with the peer that delivered it and the publisher
+    /// declared in the message, when the transport provides one.
+    ProposalPart(PeerId, Option<PeerId>, StreamMessage<Ctx::ProposalPart>),
 
     PolkaCertificate(PeerId, PolkaCertificate<Ctx>),
 
@@ -128,6 +131,8 @@ pub enum NetworkEvent<Ctx: Context> {
 
     SyncRequest(InboundRequestId, PeerId, Request<Ctx>),
     SyncResponse(OutboundRequestId, PeerId, Option<Response<Ctx>>),
+    SyncRequestFailed(OutboundRequestId, PeerId, sync::OutboundFailureReason),
+    SyncInboundRequestFailed(InboundRequestId, PeerId),
 }
 
 pub enum State<Ctx: Context> {
@@ -135,8 +140,7 @@ pub enum State<Ctx: Context> {
     Running {
         listen_addrs: Vec<Multiaddr>,
         peers: BTreeSet<PeerId>,
-        sync_subscriptions: BTreeSet<PeerId>,
-        peer_statuses: Box<BTreeMap<PeerId, Status<Ctx>>>,
+        subscriptions: Box<HashSet<(PeerId, Channel)>>,
         output_port: OutputPort<NetworkEvent<Ctx>>,
         ctrl_handle: Box<CtrlHandle>,
         recv_task: JoinHandle<()>,
@@ -178,8 +182,26 @@ pub enum Msg<Ctx: Context> {
     /// Send a request to a peer, returning the outbound request ID
     OutgoingRequest(PeerId, Request<Ctx>, RpcReplyPort<OutboundRequestId>),
 
+    /// Cancel a previously sent outbound request.
+    ///
+    /// The network layer should drop the in-flight request and any late
+    /// response that may still arrive. Implementations that lack a true
+    /// cancellation primitive (e.g. libp2p's `request_response`) may
+    /// no-op and rely on their own transport-level timeout.
+    CancelRequest(OutboundRequestId),
+
     /// Send a response for a request to a peer
     OutgoingResponse(InboundRequestId, Response<Ctx>),
+
+    /// Drop a pending inbound request without sending a response.
+    ///
+    /// Used when the request will never be answered: the requesting peer
+    /// disconnected, the connection carrying the request closed, or the host
+    /// stalled past the inbound request budget.
+    ///
+    /// Implementations must release the transport's response channel for the
+    /// request, not only their own request-id bookkeeping.
+    CancelInboundRequest(InboundRequestId),
 
     /// Request to dump the current network state
     DumpState(RpcReplyPort<Option<NetworkStateDump>>),
@@ -244,8 +266,7 @@ where
         Ok(State::Running {
             listen_addrs: Vec::new(),
             peers: BTreeSet::new(),
-            sync_subscriptions: BTreeSet::new(),
-            peer_statuses: Box::default(),
+            subscriptions: Box::new(HashSet::new()),
             output_port: OutputPort::with_capacity(128),
             ctrl_handle: Box::new(ctrl_handle),
             recv_task,
@@ -282,8 +303,7 @@ where
         let State::Running {
             listen_addrs,
             peers,
-            sync_subscriptions,
-            peer_statuses,
+            subscriptions,
             output_port,
             ctrl_handle,
             inbound_requests,
@@ -303,15 +323,8 @@ where
                     subscriber.send(NetworkEvent::PeerConnected(*peer));
                 }
 
-                for peer in sync_subscriptions.iter() {
-                    subscriber.send(NetworkEvent::PeerSyncSubscribed(*peer));
-                }
-
-                // An eager status can arrive while the engine is still spawning its sync actor.
-                // Give late subscribers the latest status from each connected peer.
-                for (peer, status) in peer_statuses.iter() {
-                    debug!(%peer, tip_height = %status.tip_height, "Delivering earlier peer status to subscriber");
-                    subscriber.send(NetworkEvent::Status(*peer, status.clone()));
+                for (peer, channel) in subscriptions.iter() {
+                    subscriber.send(NetworkEvent::PeerSubscribed(*peer, *channel));
                 }
 
                 subscriber.subscribe_to_port(output_port);
@@ -361,8 +374,8 @@ where
                 match request {
                     Ok(data) => {
                         let p2p_request_id = ctrl_handle.sync_request(peer_id, data).await?;
-                        // The requester may have dropped its reply receiver; that is benign,
-                        // so do not fail the actor (which would stop the node).
+                        // The requester may have dropped its reply receiver; that's
+                        // benign, so don't fail the actor (which would restart the Node).
                         if let Err(e) = reply_to.send(OutboundRequestId::new(p2p_request_id)) {
                             error!("Failed to send outbound request ID to requester: {e:?}");
                         }
@@ -371,25 +384,38 @@ where
                 }
             }
 
+            Msg::CancelRequest(request_id) => {
+                // libp2p's `request_response` (0.29) exposes no public API to
+                // cancel an outbound request. We rely on its per-request
+                // timeout to clean up the in-flight stream; the sync actor
+                // already drops late responses for evicted request IDs.
+                debug!(%request_id, "Cancel requested (no-op for libp2p transport)");
+            }
+
             Msg::OutgoingResponse(request_id, response) => {
-                let response = self.codec.encode(&response);
+                // Drop the map entry on both encode outcomes so a response
+                // that cannot be encoded does not leak the inbound slot.
+                // The inbound request may already have been evicted (e.g. it
+                // timed out); if so, skip rather than fail the actor.
+                let Some(libp2p_request_id) = inbound_requests.remove(&request_id) else {
+                    error!(%request_id, "Unknown inbound request ID, dropping response");
+                    return Ok(());
+                };
 
-                match response {
-                    Ok(data) => {
-                        // The request may already have timed out and been removed. Dropping
-                        // this late response is benign and must not stop the node.
-                        let Some(request_id) = inbound_requests.remove(&request_id) else {
-                            error!(%request_id, "Unknown inbound request ID, dropping response");
-                            return Ok(());
-                        };
-
-                        ctrl_handle.sync_reply(request_id, data).await?
-                    }
+                match self.codec.encode(&response) {
+                    Ok(data) => ctrl_handle.sync_reply(libp2p_request_id, data).await?,
                     Err(e) => {
                         error!(%request_id, "Failed to encode response message: {e:?}");
-                        return Ok(());
+                        ctrl_handle.sync_cancel_reply(libp2p_request_id).await?;
                     }
                 };
+            }
+
+            Msg::CancelInboundRequest(request_id) => {
+                if let Some(libp2p_request_id) = inbound_requests.remove(&request_id) {
+                    debug!(%request_id, "Dropped pending inbound request");
+                    ctrl_handle.sync_cancel_reply(libp2p_request_id).await?;
+                }
             }
 
             Msg::NewEvent(Event::Listening(addr)) => {
@@ -404,15 +430,20 @@ where
 
             Msg::NewEvent(Event::PeerDisconnected(peer_id)) => {
                 peers.remove(&peer_id);
-                sync_subscriptions.remove(&peer_id);
-                peer_statuses.remove(&peer_id);
+                subscriptions.retain(|(peer, _)| *peer != peer_id);
                 output_port.send(NetworkEvent::PeerDisconnected(peer_id));
             }
 
-            Msg::NewEvent(Event::PeerSyncSubscribed(peer_id)) => {
-                if sync_subscriptions.insert(peer_id) {
-                    output_port.send(NetworkEvent::PeerSyncSubscribed(peer_id));
+            Msg::NewEvent(Event::PeerSubscribed(peer_id, channel)) => {
+                // On the pair's first subscription to this channel, emit NetworkEvent::PeerSubscribed,
+                // which triggers a sync status broadcast to every peer.
+                if subscriptions.insert((peer_id, channel)) {
+                    output_port.send(NetworkEvent::PeerSubscribed(peer_id, channel));
                 }
+            }
+
+            Msg::NewEvent(Event::PeerUnsubscribed(peer_id, channel)) => {
+                subscriptions.remove(&(peer_id, channel));
             }
 
             Msg::NewEvent(Event::LivenessMessage(Channel::Liveness, from, data)) => {
@@ -442,7 +473,7 @@ where
                 return Ok(());
             }
 
-            Msg::NewEvent(Event::ConsensusMessage(Channel::Consensus, from, data)) => {
+            Msg::NewEvent(Event::ConsensusMessage(Channel::Consensus, from, _, data)) => {
                 let msg = match self.codec.decode(data) {
                     Ok(msg) => msg,
                     Err(e) => {
@@ -461,7 +492,12 @@ where
                 output_port.send(event);
             }
 
-            Msg::NewEvent(Event::ConsensusMessage(Channel::ProposalParts, from, data)) => {
+            Msg::NewEvent(Event::ConsensusMessage(
+                Channel::ProposalParts,
+                from,
+                published_by,
+                data,
+            )) => {
                 let msg: StreamMessage<Ctx::ProposalPart> = match self.codec.decode(data) {
                     Ok(stream_msg) => stream_msg,
                     Err(e) => {
@@ -477,10 +513,10 @@ where
                     "Received proposal part"
                 );
 
-                output_port.send(NetworkEvent::ProposalPart(from, msg));
+                output_port.send(NetworkEvent::ProposalPart(from, published_by, msg));
             }
 
-            Msg::NewEvent(Event::ConsensusMessage(Channel::Sync, from, data)) => {
+            Msg::NewEvent(Event::ConsensusMessage(Channel::Sync, from, _, data)) => {
                 let status: sync::Status<Ctx> = match self.codec.decode(data) {
                     Ok(status) => status,
                     Err(e) => {
@@ -496,12 +532,13 @@ where
 
                 trace!(%from, tip_height = %status.tip_height, "Received status");
 
-                let status = Status::new(status.tip_height, status.history_min_height);
-                peer_statuses.insert(from, status.clone());
-                output_port.send(NetworkEvent::Status(from, status));
+                output_port.send(NetworkEvent::Status(
+                    status.peer_id,
+                    Status::new(status.tip_height, status.history_min_height),
+                ));
             }
 
-            Msg::NewEvent(Event::ConsensusMessage(channel, from, _)) => {
+            Msg::NewEvent(Event::ConsensusMessage(channel, from, _, _)) => {
                 error!(%from, "Unexpected consensus message on {channel} channel");
                 return Ok(());
             }
@@ -579,6 +616,28 @@ where
                     ));
                 }
             },
+
+            Msg::NewEvent(Event::SyncRequestFailed {
+                request_id,
+                peer,
+                reason,
+            }) => {
+                output_port.send(NetworkEvent::SyncRequestFailed(
+                    OutboundRequestId::new(request_id),
+                    peer,
+                    reason,
+                ));
+            }
+
+            Msg::NewEvent(Event::SyncInboundRequestFailed { request_id, peer }) => {
+                let request_id = InboundRequestId::new(request_id);
+
+                // The sync actor casts `CancelInboundRequest` only for a request
+                // it still holds.
+                inbound_requests.remove(&request_id);
+
+                output_port.send(NetworkEvent::SyncInboundRequestFailed(request_id, peer));
+            }
 
             Msg::UpdateValidatorSet(validator_set) => {
                 info!(
