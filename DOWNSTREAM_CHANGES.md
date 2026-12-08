@@ -11,11 +11,15 @@ Starting fork `924ddf6503527c8831abe3bd78de361a027bd396`. Exact Circle base
 | Authenticated WAL checkpoints and reset | `76ef386c`, `68de0d58`, `2eb47eef` | Preserve frame and sidecar formats. Exercise torn tails, corrupt records, and repeated reset recovery. |
 | Non-mutating reads, newer signing history and replay ordering | `43c663c3`, `c03947c5`, `352e3966` | Port the worker to v0.9 inputs. Retain the newer WAL height and validate and index replay before startup effects. |
 | Worker liveness and shutdown | `78c617c8`, `8f076d0e`, `9828de16` | Keep worker probe, join and producer-before-WAL shutdown. Preserve upstream safety-halt watch and worker panic handling. |
-| Transactional builder startup | `9828de16`, `924ddf65` | Register children after successful spawn. Stop owned actors on failure; exercise a caller-owned WAL under an invalid sync config. |
+| Transactional builder startup | `9828de16`, `924ddf65` | Register children after successful spawn. Stop owned actors on failure; exercise a caller-owned WAL during network startup failure. |
 | Local sync retry identity | `58214581`, `b343220f` | Use v0.9 outcomes. Scope the backoff timer and release to the originating request, with a stale replacement regression. |
-| Buffered ranges, eager restart and early status | `58214581`, `59b889ba`, `6a9ce592`, `b343220f` | Revalidate v0.9 queue and subscription-triggered status on the earlier fixtures before asserting parity. |
-| Cross-round validity and validator proof reconnect | `4fd31aa3`, `23adbd9c` | Revalidate v0.9 proposal keeper, proof admission and reconnect with the earlier fixtures and Emerald release pair. |
-| Proposal mode transition | `924ddf65` | Keep scheduled activation on the preparation release. Phase 3 uses fixed ProposalAndParts after local signing-history preflight. |
+| Buffered ranges, eager restart and early status | `58214581`, `59b889ba`, `6a9ce592`, `b343220f` | Use upstream periodic cached-peer requests, uncovered ranges, bounded in-flight/read-ahead tracking and subscription-triggered status. The late-start and eager restart suites pass. |
+| Cross-round validity and validator proof reconnect | `4fd31aa3`, `23adbd9c` | Use upstream cross-round promotion in the proposal keeper and validator proof reconnect handling. Focused forwarding and reconnect suites pass. |
+| Proposal mode transition | `924ddf65` | Keep scheduled activation on the preparation release. Fence nonempty or interrupted pre-activation WALs under the file lock before recovery edits. |
+
+The candidate consumed by Emerald is `38345b8a391600a35ad4827a7b3875af6bfbbc5c`. Both release histories
+are ancestors. With three test threads and retries disabled, `cargo all-tests --locked` passed 1,163 tests
+with nine skips. The forced-compression WAL suite also passed with a single test thread.
 
 Phase 4 tracks upstream contributions and fork retirement. This section records the v0.9 reconciliation; the
 historical v0.7 tables below preserve the original decisions and evidence.
