@@ -13,17 +13,18 @@ Starting fork `924ddf6503527c8831abe3bd78de361a027bd396`. Exact Circle base
 | Worker liveness and shutdown | `78c617c8`, `8f076d0e`, `9828de16` | Keep worker probe, join and producer-before-WAL shutdown. Preserve upstream safety-halt watch and worker panic handling. |
 | Transactional builder startup | `9828de16`, `924ddf65` | Register children after successful spawn. Stop owned actors on failure; exercise a caller-owned WAL during network startup failure. |
 | Local sync retry identity | `58214581`, `b343220f` | Use v0.9 outcomes. Scope the backoff timer and release to the originating request, with a stale replacement regression. |
-| Buffered ranges, eager restart and early status | `58214581`, `59b889ba`, `6a9ce592`, `b343220f` | Use upstream periodic cached-peer requests, uncovered ranges, bounded in-flight/read-ahead tracking and subscription-triggered status. The late-start and eager restart suites pass. |
+| Buffered ranges, eager restart and early status | `58214581`, `59b889ba`, `6a9ce592`, `b343220f` | Use upstream periodic cached-peer requests, uncovered ranges and bounded queues. Replay the latest peer status to late subscribers and announce on connection or Sync subscription. |
 | Cross-round validity and validator proof reconnect | `4fd31aa3`, `23adbd9c` | Use upstream cross-round promotion in the proposal keeper and validator proof reconnect handling. Focused forwarding and reconnect suites pass. |
 | Proposal mode transition | `924ddf65` | Keep scheduled activation on the preparation release. Fence nonempty or interrupted pre-activation WALs under the file lock before recovery edits. |
 
-Emerald pins `6d02e681efff05137f866b723b2f5b4cd26bc66a`. Both release histories are ancestors.
+Emerald pins `866aa5f6e4b6033392cb9db711814c4cf1aea3de`. Both release histories are ancestors.
 Reconciliation checkpoint `38345b8a` passed 1,163 workspace tests with three threads and retries disabled.
 The review added tests for early rejection of contradictory signed records, persistence of new replay choices
 before publication or restream, and the requirement for an existing authenticated WAL on scheduled homes.
 The connector keeps the caller informed when an application reply closes. An isolated Emerald rehearsal
 recovered certified blocks from v0.7 peers and left all three WAL files unchanged when refusing a
-pre-activation home.
+pre-activation home. The eager restart scenario stalled when a disconnected validator retained a newer WAL
+and missed status from its waiting peers. Both restart orderings passed after restoring status replay.
 
 Phase 4 tracks upstream contributions and fork retirement. This section records the v0.9 reconciliation; the
 historical v0.7 tables below preserve the original decisions and evidence.
