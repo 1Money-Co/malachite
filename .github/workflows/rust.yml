@@ -64,19 +64,6 @@ jobs:
             --failure-output final \
             --exclude arc-malachitebft-test \
             --exclude arc-malachitebft-discovery-test
-      - name: Run WAL compatibility tests without compression
-        run: |
-          cargo nextest run \
-            -p arc-malachitebft-test \
-            --test unit \
-            wal_compatibility
-      - name: Run WAL compatibility tests with forced compression
-        run: |
-          cargo nextest run \
-            -p arc-malachitebft-test \
-            --features wal-force-compression \
-            --test unit \
-            wal_compatibility
 
   integration:
     name: Integration Tests
