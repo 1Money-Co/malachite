@@ -17,9 +17,13 @@ Starting fork `924ddf6503527c8831abe3bd78de361a027bd396`. Exact Circle base
 | Cross-round validity and validator proof reconnect | `4fd31aa3`, `23adbd9c` | Use upstream cross-round promotion in the proposal keeper and validator proof reconnect handling. Focused forwarding and reconnect suites pass. |
 | Proposal mode transition | `924ddf65` | Keep scheduled activation on the preparation release. Fence nonempty or interrupted pre-activation WALs under the file lock before recovery edits. |
 
-The candidate consumed by Emerald is `38345b8a391600a35ad4827a7b3875af6bfbbc5c`. Both release histories
-are ancestors. With three test threads and retries disabled, `cargo all-tests --locked` passed 1,163 tests
-with nine skips. The forced-compression WAL suite also passed with a single test thread.
+Emerald pins `6d02e681efff05137f866b723b2f5b4cd26bc66a`. Both release histories are ancestors.
+Reconciliation checkpoint `38345b8a` passed 1,163 workspace tests with three threads and retries disabled.
+The review added tests for early rejection of contradictory signed records, persistence of new replay choices
+before publication or restream, and the requirement for an existing authenticated WAL on scheduled homes.
+The connector keeps the caller informed when an application reply closes. An isolated Emerald rehearsal
+recovered certified blocks from v0.7 peers and left all three WAL files unchanged when refusing a
+pre-activation home.
 
 Phase 4 tracks upstream contributions and fork retirement. This section records the v0.9 reconciliation; the
 historical v0.7 tables below preserve the original decisions and evidence.
