@@ -141,6 +141,7 @@ pub enum State<Ctx: Context> {
         listen_addrs: Vec<Multiaddr>,
         peers: BTreeSet<PeerId>,
         subscriptions: Box<HashSet<(PeerId, Channel)>>,
+        peer_statuses: Box<HashMap<PeerId, Status<Ctx>>>,
         output_port: OutputPort<NetworkEvent<Ctx>>,
         ctrl_handle: Box<CtrlHandle>,
         recv_task: JoinHandle<()>,
@@ -267,6 +268,7 @@ where
             listen_addrs: Vec::new(),
             peers: BTreeSet::new(),
             subscriptions: Box::new(HashSet::new()),
+            peer_statuses: Box::default(),
             output_port: OutputPort::with_capacity(128),
             ctrl_handle: Box::new(ctrl_handle),
             recv_task,
@@ -304,6 +306,7 @@ where
             listen_addrs,
             peers,
             subscriptions,
+            peer_statuses,
             output_port,
             ctrl_handle,
             inbound_requests,
@@ -325,6 +328,11 @@ where
 
                 for (peer, channel) in subscriptions.iter() {
                     subscriber.send(NetworkEvent::PeerSubscribed(*peer, *channel));
+                }
+
+                // Sync can subscribe after healthy peers have already sent their eager status.
+                for (peer, status) in peer_statuses.iter() {
+                    subscriber.send(NetworkEvent::Status(*peer, status.clone()));
                 }
 
                 subscriber.subscribe_to_port(output_port);
@@ -431,6 +439,7 @@ where
             Msg::NewEvent(Event::PeerDisconnected(peer_id)) => {
                 peers.remove(&peer_id);
                 subscriptions.retain(|(peer, _)| *peer != peer_id);
+                peer_statuses.remove(&peer_id);
                 output_port.send(NetworkEvent::PeerDisconnected(peer_id));
             }
 
@@ -532,10 +541,9 @@ where
 
                 trace!(%from, tip_height = %status.tip_height, "Received status");
 
-                output_port.send(NetworkEvent::Status(
-                    status.peer_id,
-                    Status::new(status.tip_height, status.history_min_height),
-                ));
+                let status = Status::new(status.tip_height, status.history_min_height);
+                peer_statuses.insert(from, status.clone());
+                output_port.send(NetworkEvent::Status(from, status));
             }
 
             Msg::NewEvent(Event::ConsensusMessage(channel, from, _, _)) => {

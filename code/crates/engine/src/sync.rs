@@ -1216,8 +1216,9 @@ where
                 .await?;
             }
 
-            Msg::NetworkEvent(NetworkEvent::PeerSubscribed(peer_id, Channel::Sync)) => {
-                debug!(%peer_id, "Peer subscribed to sync channel, broadcasting status");
+            Msg::NetworkEvent(NetworkEvent::PeerConnected(peer_id))
+            | Msg::NetworkEvent(NetworkEvent::PeerSubscribed(peer_id, Channel::Sync)) => {
+                debug!(%peer_id, "Sync peer connected or subscribed, broadcasting status");
 
                 self.process_input(&myself, state, sync::Input::SendStatusUpdate)
                     .await?;
