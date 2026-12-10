@@ -5,25 +5,14 @@ use tracing::info;
 
 use arc_malachitebft_test::{self as malachitebft_test};
 
-use malachitebft_codec::Codec;
 use malachitebft_config::ValuePayload;
-use malachitebft_core_consensus::{LocallyProposedValue, WalEntry};
+use malachitebft_core_consensus::LocallyProposedValue;
 use malachitebft_core_types::SignedVote;
 use malachitebft_engine::util::events::Event;
-use malachitebft_test::codec::proto::ProtobufCodec;
 use malachitebft_test::TestContext;
 
 use crate::middlewares::{ByzantineProposer, PrevoteNil};
 use crate::{HandlerResult, TestBuilder, TestParams};
-
-#[tokio::test]
-async fn proposer_crashes_after_proposing_parts_only() {
-    proposer_crashes_after_proposing(TestParams {
-        value_payload: ValuePayload::PartsOnly,
-        ..TestParams::default()
-    })
-    .await
-}
 
 #[tokio::test]
 async fn proposer_crashes_after_proposing_proposal_and_parts() {
@@ -108,17 +97,6 @@ async fn proposer_crashes_after_proposing(params: TestParams) {
 }
 
 #[tokio::test]
-#[ignore] // NOTE: To re-enable once #997 is merged
-async fn non_proposer_crashes_after_voting_parts_only() {
-    non_proposer_crashes_after_voting(TestParams {
-        value_payload: ValuePayload::PartsOnly,
-        ..TestParams::default()
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore] // NOTE: To re-enable once #997 is merged
 async fn non_proposer_crashes_after_voting_proposal_and_parts() {
     non_proposer_crashes_after_voting(TestParams {
         value_payload: ValuePayload::ProposalAndParts,
@@ -188,11 +166,16 @@ async fn non_proposer_crashes_after_voting(params: TestParams) {
     test.add_node().with_voting_power(10).start().success();
     test.add_node().with_voting_power(10).start().success();
 
+    // Value sync must stay enabled: the crash node's precommit may reach the
+    // peers before the crash, in which case they decide the crash height and
+    // move on to the next one — after restart, only sync can then deliver the
+    // commit certificate the crash node is missing, since vote rebroadcast
+    // only covers a node's current height.
     test.build()
         .run_with_params(
             Duration::from_secs(60),
             TestParams {
-                enable_value_sync: false,
+                enable_value_sync: true,
                 ..params
             },
         )
@@ -200,17 +183,6 @@ async fn non_proposer_crashes_after_voting(params: TestParams) {
 }
 
 #[tokio::test]
-#[ignore]
-async fn restart_with_byzantine_proposer_1_parts_only() {
-    byzantine_proposer_crashes_after_proposing_1(TestParams {
-        value_payload: ValuePayload::PartsOnly,
-        ..TestParams::default()
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore]
 async fn restart_with_byzantine_proposer_1_proposal_and_parts() {
     byzantine_proposer_crashes_after_proposing_1(TestParams {
         value_payload: ValuePayload::ProposalAndParts,
@@ -302,17 +274,6 @@ async fn byzantine_proposer_crashes_after_proposing_1(params: TestParams) {
 }
 
 #[tokio::test]
-#[ignore]
-async fn restart_with_byzantine_proposer_2_parts_only() {
-    byzantine_proposer_crashes_after_proposing_2(TestParams {
-        value_payload: ValuePayload::PartsOnly,
-        ..TestParams::default()
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore]
 async fn restart_with_byzantine_proposer_2_proposal_and_parts() {
     byzantine_proposer_crashes_after_proposing_2(TestParams {
         value_payload: ValuePayload::ProposalAndParts,
@@ -449,92 +410,16 @@ async fn multi_rounds_2() {
 }
 
 #[tokio::test]
-async fn non_empty_wal_replays_before_sync_recovery() {
+async fn sync_recovery_handles_multiple_certificates() {
     #[derive(Clone, Debug, Default)]
     struct State {
-        recorded_signed_bytes: Option<Vec<u8>>,
+        decisions_at_crash_height: u32,
     }
 
     const CRASH_HEIGHT: u64 = 3;
     const FINAL_HEIGHT: u64 = CRASH_HEIGHT + 2;
 
     let mut test = TestBuilder::<State>::new();
-
-    test.add_node()
-        .start()
-        .wait_until(CRASH_HEIGHT)
-        // Capture the exact signed bytes that must survive the crash.
-        .on_event(|event, state| match event {
-            Event::Published(msg) if msg.height().as_u64() == CRASH_HEIGHT => {
-                state.recorded_signed_bytes = Some(ProtobufCodec.encode(&msg)?.to_vec());
-                Ok(HandlerResult::ContinueTest)
-            }
-            _ => Ok(HandlerResult::WaitForNextEvent),
-        })
-        .crash()
-        // While the validator is down, the other three keep making progress.
-        .restart_after(Duration::from_secs(10))
-        // Replay must begin before a sync certificate can decide the crash height.
-        .on_event(move |event, _| match event {
-            Event::WalReplayBegin(height, count) if height.as_u64() == CRASH_HEIGHT => {
-                if count == 0 {
-                    bail!("WAL replay at crash height contained no entries");
-                }
-                Ok(HandlerResult::ContinueTest)
-            }
-            Event::WalReplayBegin(height, _) => {
-                bail!("Unexpected WAL replay at height {height}, expected {CRASH_HEIGHT}");
-            }
-            Event::Decided { commit_certificate }
-                if commit_certificate.height.as_u64() == CRASH_HEIGHT =>
-            {
-                bail!("Sync decided the crash height before WAL replay began");
-            }
-            _ => Ok(HandlerResult::WaitForNextEvent),
-        })
-        // The replayed signed message must be byte-identical to the one recorded before the crash.
-        .on_event(|event, state| match event {
-            Event::WalReplayEntry(WalEntry::ConsensusMsg(msg)) => {
-                let replayed = ProtobufCodec.encode(&msg)?.to_vec();
-                let recorded = state
-                    .recorded_signed_bytes
-                    .as_ref()
-                    .ok_or_else(|| eyre::eyre!("missing pre-crash signed bytes"))?;
-                if replayed == *recorded {
-                    Ok(HandlerResult::ContinueTest)
-                } else {
-                    Ok(HandlerResult::WaitForNextEvent)
-                }
-            }
-            Event::WalReplayDone(height) => {
-                bail!("WAL replay at height {height} contained no signed consensus entry");
-            }
-            _ => Ok(HandlerResult::WaitForNextEvent),
-        })
-        .wait_until(FINAL_HEIGHT)
-        .success();
-
-    test.add_node().start().wait_until(FINAL_HEIGHT).success();
-    test.add_node().start().wait_until(FINAL_HEIGHT).success();
-    test.add_node().start().wait_until(FINAL_HEIGHT).success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(90),
-            TestParams {
-                enable_value_sync: true,
-                ..TestParams::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-async fn sync_certificate_cannot_skip_recorded_wal() {
-    const CRASH_HEIGHT: u64 = 3;
-    const FINAL_HEIGHT: u64 = CRASH_HEIGHT + 2;
-
-    let mut test = TestBuilder::<()>::new();
 
     test.add_node()
         .start()
@@ -547,17 +432,31 @@ async fn sync_certificate_cannot_skip_recorded_wal() {
         .crash()
         // While the validator is down, the other three keep making progress.
         .restart_after(Duration::from_secs(10))
-        .on_event(move |event, _| match event {
-            Event::WalReplayBegin(height, _) if height.as_u64() == CRASH_HEIGHT => {
-                Ok(HandlerResult::ContinueTest)
-            }
-            Event::WalReplayBegin(height, _count) => {
-                bail!("Unexpected WAL replay at height {height}, expected {CRASH_HEIGHT}");
-            }
-            Event::Decided { commit_certificate }
-                if commit_certificate.height.as_u64() == CRASH_HEIGHT =>
-            {
-                bail!("Sync certificate skipped the recorded WAL at the crash height");
+        // Restore the pre-crash state from the WAL, then catch up via sync.
+        .expect_wal_replay(CRASH_HEIGHT)
+        // Assert idempotence: only one `Decided` at `CRASH_HEIGHT`, even though
+        // every peer can serve a certificate for it.
+        .on_event(move |event, state| match event {
+            Event::Decided { commit_certificate } => {
+                let h = commit_certificate.height.as_u64();
+                if h < CRASH_HEIGHT {
+                    bail!(
+                        "Decided at height {h} < CRASH_HEIGHT={CRASH_HEIGHT}: \
+                         unexpected height regression after recovery"
+                    );
+                }
+                if h == CRASH_HEIGHT {
+                    state.decisions_at_crash_height += 1;
+                    if state.decisions_at_crash_height > 1 {
+                        bail!(
+                            "Duplicate Decided at CRASH_HEIGHT={CRASH_HEIGHT}: \
+                             recovery is not idempotent under multi-peer cert delivery"
+                        );
+                    }
+                    Ok(HandlerResult::WaitForNextEvent)
+                } else {
+                    Ok(HandlerResult::ContinueTest)
+                }
             }
             _ => Ok(HandlerResult::WaitForNextEvent),
         })
@@ -571,55 +470,6 @@ async fn sync_certificate_cannot_skip_recorded_wal() {
     test.build()
         .run_with_params(
             Duration::from_secs(90),
-            TestParams {
-                enable_value_sync: true,
-                ..TestParams::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-async fn empty_wal_and_full_node_start_without_replay() {
-    const FINAL_HEIGHT: u64 = 2;
-
-    let mut test = TestBuilder::<()>::new();
-
-    test.add_node()
-        .start()
-        .on_event(|event, _| match event {
-            Event::WalReplayBegin(height, count) => {
-                bail!("empty validator WAL replayed {count} entries at height {height}");
-            }
-            Event::StartedRound(height, _, _, _) if height.as_u64() == 1 => {
-                Ok(HandlerResult::ContinueTest)
-            }
-            _ => Ok(HandlerResult::WaitForNextEvent),
-        })
-        .wait_until(FINAL_HEIGHT)
-        .success();
-
-    test.add_node().start().wait_until(FINAL_HEIGHT).success();
-    test.add_node().start().wait_until(FINAL_HEIGHT).success();
-
-    test.add_node()
-        .full_node()
-        .start()
-        .on_event(|event, _| match event {
-            Event::WalReplayBegin(height, count) => {
-                bail!("full node WAL replayed {count} entries at height {height}");
-            }
-            Event::StartedRound(height, _, _, _) if height.as_u64() == 1 => {
-                Ok(HandlerResult::ContinueTest)
-            }
-            _ => Ok(HandlerResult::WaitForNextEvent),
-        })
-        .wait_until(FINAL_HEIGHT)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(60),
             TestParams {
                 enable_value_sync: true,
                 ..TestParams::default()

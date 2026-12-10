@@ -5,6 +5,8 @@
 * 2026-01-27: Initial version
 * 2026-02-02: Version submitted for revision
 * 2026-02-04: Reviewed and published version
+* 2026-09-09: Cross-checking re-derived votes and proposals against the WAL
+* 2026-09-11: Aligned the certificate persistence rules with the WAL codec
 
 ## Context
 
@@ -99,8 +101,7 @@ the driver is also responsible for removing the non-determinism present in
 Tendermint's [pseudo-code][pseudo-code], which in situations when multiple
 `upon` clauses can be activated, assumes that any of them could be chosen at
 random.
-The driver establishes priorities among potentially complex events, thereby
-making Malachite’s operation deterministic.
+The driver establishes priorities among potentially complex events, thereby making Malachite’s operation deterministic.
 
 The third layer of the consensus implementation,
 the [malachitebft-core-consensus][consensus-crate] crate,
@@ -132,7 +133,7 @@ representing the reception of the corresponding message from the network,
 to form the `Proposal` input provided to the driver and the state machine,
 which are unaware of the operation of the value dissemination protocol.
 
-The fourth and last layer of the consensus implementation is the
+The fourth and last layer of the consensus implementation is the 
 [malachitebft-engine][engine-crate] crate, which provides a standard
 implementation for all the effects, i.e., interactions with the host system,
 requested by the core consensus layer.
@@ -276,8 +277,7 @@ persist all the outstanding inputs.
 
 All previous discussion boils down to this point: how is the operation of a
 recovery process?
-A key initial consideration is that, a priori, Malachite does not know whether
-it is operating in ordinary or recovery mode.
+A key initial consideration is that, a priori, Malachite does not know whether it is operating in ordinary or recovery mode.
 The consensus layer, in either operation mode, waits for a `StartHeight` input
 from the application indicating the height number `H` to start.
 At this point Malachite should open and load the WAL contents to check if it
@@ -338,7 +338,7 @@ to request the logging of an input to the WAL:
 ```rust
     /// Append an entry to the Write-Ahead Log for crash recovery
     /// If the WAL is not at the given height, the entry should be ignored.
-    ///
+    /// 
     /// Resume with: [`resume::Continue`]`
     WalAppend(Ctx::Height, WalEntry<Ctx>, resume::Continue),
 ```
@@ -408,7 +408,7 @@ the logic interacting with the WAL was naturally implemented at this layer.
 
 ### Inputs
 
-A new `WalEntry` type defines the consensus inputs that are persisted to the WAL:
+A `WalEntry` type defines the consensus inputs that are persisted to the WAL:
 
 ```rust
 pub enum WalEntry<Ctx: Context> {
@@ -423,17 +423,31 @@ When compared to the [malachitebft-core-consensus][consensus-crate] crate's
 `Input` type, notice:
 
 - `Vote` and `Proposal` inputs were merged into `WalEntry::ConsensusMsg`
-- `Propose` and `ProposedValue` inputs were merged into `WalEntry::ProposedValue`
+- `ProposedValue` is mapped to `WalEntry::ProposedValue`, without its
+  `ValueOrigin`, as replay always re-emerges from local storage; the `Propose`
+  input is not persisted, being converted to a `ProposedValue` downstream
 - `TimeoutElapsed` is directly mapped to `WalEntry::Timeout`
 - `PolkaCertificate` is directly mapped to `WalEntry::PolkaCertificate`
 
+The implementation encodes an entry as a one-byte variant tag followed by its
+payload, rather than as a Rust enum: a length prefix and the codec-encoded bytes
+for `ConsensusMsg`, `ProposedValue` and `PolkaCertificate`, and a fixed-width
+custom format for `Timeout`.
+Any input outside this set is rejected rather than silently dropped, as the WAL
+contract forbids partial writes.
+
 So, all the [list of inputs](#inputs) that must be persisted were contemplated.
-There are, however, important exceptions: some inputs produced by the
-synchronization protocol (`SyncValueResponse`, which includes a `CommitCertificate`)
-and the liveness protocol (`RoundCertificate`) are not persisted.
-They are all **Certificate**s, namely types that aggregate multiple `Vote` inputs.
-By not persisting those inputs - namely, the `Vote` inputs not already persisted -
-recovering processes may behave inconsistently (see [issue #1445][issue-certs]).
+The inputs carrying a **Certificate**, namely a type that aggregates multiple
+`Vote` inputs, each reach the WAL by their own route.
+The `PolkaCertificate` input produced by the liveness protocol is persisted as a
+whole.
+The `RoundCertificate` input, also produced by the liveness protocol, is
+dissolved into its individual votes, each persisted as a `Vote` input: replaying
+them re-reaches the same threshold, from which the certificate is rebuilt.
+The exception is the `SyncValueResponse` input produced by the synchronization
+protocol: neither it nor the `CommitCertificate` it carries is persisted, so the
+`Vote` inputs it aggregates are not persisted either and recovering processes may
+behave inconsistently (see [issue #1445][issue-certs]).
 
 To conclude the list of `Input`s, `StartHeight` is not persisted to the WAL but
 this input leads to either:
@@ -451,8 +465,8 @@ height number, write it to the WAL header, and truncates the WAL.
 It is invoked whenever `StartHeight` input is received from the application
 for the first time for a height.
 
-> It is also used in the case of the `RestartHeight` input, an _unsafe command_
-> that instructs Malachite to _ignore_ the WAL's contents.
+> Once consensus has started, a `StartHeight` input for a height other than the
+> next one stops consensus instead of resetting the WAL.
 
 Note that all entries in the WAL must belong to the height the WAL is
 configured for, written as part of its header.
@@ -469,12 +483,6 @@ The `fetch_entries` method is used to iterate through the WAL and collect all st
 `WalEntry` instances, that are returned to the consensus engine.
 If `WalEntry` instances are returned, the consensus engine is set to
 `Phase::Recovering` and the persisted inputs are replayed by the `wal_replay` method.
-For a validator with a non-empty WAL, this replay happens immediately, before the
-synchronization actor is told that the height has started. A sync certificate
-therefore cannot replace or skip reconstruction of the recorded crash state.
-The former `wal_replay_delay` configuration key is no longer part of
-`ConsensusConfig`. Serde accepts it as an unknown legacy TOML key, but it has no
-runtime effect.
 This method reconstructs the associated consensus `Input`s and apply them using the
 `process_input` method, which is the same used to process ordinary inputs.
 The `Phase::Recovering` flag is only used for: (i) blocking the `WalAppend`
@@ -493,26 +501,44 @@ the case in which the process crashes or is shut down again.
 In addition, all inputs processed during normal operation are appended to the
 WAL as usual.
 
-The entry framing uses stable tag bytes: `0x01` for a signed consensus message,
-`0x02` for a timeout, `0x04` for a proposed value, and `0x08` for a polka
-certificate. The Phase-1 decoder does not safely halt on an unknown `0x08`
-entry. It logs and drops the entry while collecting the WAL, detects that fewer
-entries decoded than the WAL contains, and returns a replay error. Phase-1
-consensus then emits `WalReplayError`, substitutes an empty replay result, and
-continues normal operation. The WAL bytes remain unchanged, but the validator
-has recovered without its recorded votes or lock certificate.
+#### Cross-checking re-derived messages
 
-Once a validator writes `0x08`, it must keep this version or a later compatible
-decoder while its current WAL contains any `0x08` record. Advancing to a later
-height is insufficient because that height can write another `0x08`. Downgrade
-is permitted only after proving the current WAL contains no `0x08`; there is no
-preflight guard or WAL marker, so the node is roll-forward-only when that
-absence cannot be established.
+Replaying inputs reproduces the driver's outputs as well, among them the votes
+and proposals the process itself cast before crashing: those messages are
+re-derived.
+The messages the process recorded for the height being replayed are therefore
+indexed before the replay loop starts, and the index is consulted before
+signing.
+When the record agrees with the re-derived message, its signature is reused and
+the signer is not called.
+When the WAL holds no record, the crash interrupted the process before it could
+record what it was about to send: this is live behavior, and the message is
+signed and sent as usual.
+When the record disagrees, it is considered a non-determinism bug and the replay
+fails.
+The alternative would be to broadcast an equivocating message.
 
-The only decoder-free proof is taken while the node is stopped: a WAL file that is exactly 12 bytes contains only
-the four-byte version and eight-byte sequence header, so it contains no entries and therefore no `0x08`. Any longer
-WAL requires a compatible decoder or dump tool to inspect every entry. Grepping the file is not proof because entries
-may be compressed. If the operator cannot prove absence, the only safe action is to roll forward.
+The index is built upfront because a message is appended to the WAL only after
+the input that triggers it, so re-derivation always runs before replay reaches
+the record.
+The lookup is keyed on the height and round of the message, and on its type for
+votes, rather than on its position in the WAL.
+Positional lookup would be brittle: replay does not observe the same input
+sequence as the original run.
+Some inputs, such as round certificates, do not translate 1-to-1 when being
+replayed.
+
+This is the same reasoning that leads `LocallyProposedValue` and
+`ProposedValue` to be [persisted verbatim](#inputs) rather than requested from
+the application again, applied one layer further in.
+Given the same replayed inputs, the driver is required to be deterministic, so
+a message that comes out different is evidence that it was not.
+The vote extension is the exception, for the reason those inputs are stored in
+the first place: it is supplied by the application and need not be reproducible
+across a restart.
+It is excluded from the comparison, and from the vote's signing preimage as
+well, so that a recorded signature stays valid for a re-derived vote differing
+only in its extension.
 
 ### Persistence
 
@@ -526,7 +552,8 @@ when an input produces outputs or relevant state transitions, a blocking
 Synchronous writes, using the `wal_flush` consensus engine method, are performed:
 
 1. When a new round of consensus is started, via the `StartRound` effect;
-2. When a consensus message is broadcast, via the `PublishConsensusMsg` effect;
+2. When a consensus or liveness message is broadcast, via the
+   `PublishConsensusMsg` and `PublishLivenessMsg` effects;
 3. When a value is finalized by the consensus, via the `Decide` effect.
 
 Notice that synchronous writes are performed whenever the effect is
@@ -541,93 +568,27 @@ way to propagate and handle errors asynchronously ([#1435][issue-async]).
 
 The Write-Ahead Log is a crucial component for the operation of a consensus
 process.
-As a result, errors when attempting to append inputs to the WAL **must be
-critical**. Runtime append, flush, and unknown-outcome WAL actor-call failures
-notify the node supervisor before consensus remains pending. The supervisor
-sets the `node_safety_failure` gauge, stops the safety-relevant runtime
-children, and keeps both itself and the application connector alive. The open
-connector keeps the embedding application's work channel pending. The path does
-not emit `WalWriteError` or return a process failure, so an automatic
-`Restart=on-failure` policy cannot restart the validator into an uncertain
-durability state.
+As a result, errors when attempting to append inputs to the WAL
+**must be critical**.
+At the moment, from this [commit](https://github.com/circlefin/malachite/commit/38f113f6c81da0af32a748718b2d87ab64e3a72f),
+consensus hangs forever in case of any WAL operational error.
 
-An operator should treat the safety gauge, the safety-failure log, stopped safety-relevant runtime children, and a
-still-running connector and supervisor as a safety halt. The operator must diagnose the WAL and underlying storage,
-preserve the WAL and application state as evidence, and restart explicitly only after establishing that the stored
-state is safe. Deleting, truncating, replacing, or restoring a stale WAL is not a recovery procedure.
+A second source of errors occurs during WAL replay and requires special attention: an error at a given entry implies that all subsequent WAL entries are corrupted.
+Notice that crashes can happen at any time of the execution, including the
+instant at which a WAL entry is being persisted to stable storage.
+A crash at this point will likely render a suffix of the WAL corrupted.
+This, however, is not a threat for safety because the outputs produced by the
+associated state-machine transition are only emitted after the WAL is
+[persisted](#persistence-1).
+Since the append operation has not been concluded with success, the output was
+not emitted, therefore it is just like it has never been produced.
 
-Startup failures are split by what is known:
-
-- A malformed file found while opening the WAL fails the build visibly and leaves every byte unchanged.
-- A reset or fetch transport/I/O failure emits `WalResetError` and stops consensus and the node. This is a liveness
-  failure: no successfully fetched replay state was discarded and the embedding process may restart it.
-- A fetched entry that fails frame reading or decoding enters the supervisor safety hang. The gauge is set before
-  safety-relevant children stop, and consensus never transitions to normal operation.
-
-This is also distinct from an ordinary non-safety child failure, which terminates the node so the embedding
-application or service manager can recover liveness.
-
-Normal shutdown stops consensus and sync before the WAL, continues cleanup after an individual child-stop failure,
-and joins the blocking WAL worker before the WAL actor returns. `EngineHandle::shutdown` deliberately has no internal
-deadline: a worker stuck inside `fsync` can therefore block it. Deployments must configure a service-manager stop
-timeout and use forced process termination as the final backstop after preserving diagnostics.
-Keep servicing application requests while awaiting engine shutdown so in-flight consensus handlers can finish.
-
-### Recovering an interrupted append
-
-The file-backed engine WAL keeps an activation record (`.managed`) and a `.checkpoint` beside the WAL. Before
-acknowledging an advancing flush, it syncs the WAL, writes and syncs a checkpoint for the sequence and exact
-committed prefix, atomically replaces the checkpoint, and syncs the directory. The checkpoint includes a digest of
-the raw committed bytes. Keep the WAL and both metadata files together. A managed WAL is roll-forward only, since
-an older binary does not keep the checkpoint current. Keep the same restorable generation across all files.
-
-#### If an older binary opens a managed WAL
-
-Stop the node and prevent automatic restart. Preserve the node home, application store, WAL, `.managed`,
-`.checkpoint`, diagnostic archives, and logs. An older writer can advance the WAL sequence or replace its
-contents without updating the checkpoint. A later upgrade can then fail with
-`WAL does not match the committed checkpoint` or `Committed WAL prefix digest mismatch`.
-
-Keep both metadata files in place. Removing them would make the engine adopt the remaining bytes as a legacy WAL.
-Strict decoding can validate those bytes but cannot establish that all prior signing history survived. Escalate for
-assessment of the node's recorded votes and certificates against the application's durable height and the
-network's finalized state. Resume signing with a compatible binary only after that assessment establishes a safe
-recovery path. A successful open by itself is insufficient.
-
-#### Short final frames and diagnostic retention
-
-On reopen, validate the complete committed prefix, then inspect the uncommitted suffix. Keep and seal complete
-valid frames before replay. When an incomplete final frame starts after the committed boundary, write and sync a
-`.torn-*` diagnostic copy and its directory before trimming and syncing the WAL. Restart can repeat this repair.
-An oversized length, complete bad CRC, decompression or decode failure, committed-prefix mismatch, or missing
-managed checkpoint blocks startup. A complete legacy WAL activates without rewriting its records. An incomplete
-legacy WAL remains untouched because it has no committed boundary.
-
-The `.torn-*` files are diagnostic copies and replay reads only the active WAL. Retain the copies during an
-investigation. Once the incident is closed and its retention requirements are met, remove only the diagnostic
-copies in accordance with the incident retention policy. Keep the active WAL, `.managed`, and `.checkpoint` together.
-
-#### Interrupted height resets
-
-A pending forward reset requires the application to confirm the target from durable state before the WAL completes
-it. An interrupted same-height reset or a mismatch between the confirmed height and the target blocks progress.
-This includes an application that is behind the target. Keep the node stopped and preserve the WAL and pending
-reset intent for investigation.
-
-Before replay, validate the entire input batch and index recorded local votes and proposals. Reuse their signatures,
-safety-hang on divergent signing choices, and seal newly signed replay outputs before publication or application
-restream.
-Keep the signing index through the height. A node whose application is behind an intact, settled WAL can catch
-up with signing disabled below the WAL height. Normal full-node startup at the WAL height preserves its records.
-An authorized forward height change still resets the WAL to the new height.
-
-If startup still fails, stop the node and preserve the WAL, its companion files, application state and storage
-diagnostics. Escalate for analysis that accounts for all recorded votes and certificates. Never remove bytes by
-hand, replace or reset the WAL, or restore stale signing state to force a restart.
-
-In summary, this version fails closed at the first corrupt or unknown replay entry and does not transition consensus
-to normal operation. Phase 1 is different: an unknown `0x08` produces a replay error but consensus continues with an
-empty replay result. The unchanged bytes do not make that downgrade safe.
+In summary, as discussed in [issue #1434][issue-corrupt], corruptions at
+the tail of the WAL should not produce a critical error.
+The entries successfully decoded should be replayed, and the WAL should be
+truncated to the end of the latest successfully decoded entry.
+The last step is needed to enable further appending inputs to the WAL when the
+recovery is concluded and new inputs are processed in "normal" operation.
 
 ## Status
 

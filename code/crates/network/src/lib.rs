@@ -38,6 +38,9 @@ pub use peer_type::PeerType;
 
 pub mod peer_scoring;
 
+mod persistent_peers;
+use persistent_peers::PersistentPeers;
+
 mod utils;
 
 mod ip_limits;
@@ -56,8 +59,17 @@ use handle::Handle;
 const METRICS_PREFIX: &str = "malachitebft_network";
 const DISCOVERY_METRICS_PREFIX: &str = "malachitebft_discovery";
 
+/// Cadence of the network task's housekeeping timer.
+///
+/// TODO: Using 1 second for now, for faster reconnection during testing.
+/// Maybe adjust via config in the future.
+const PERIODIC_TICK: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProtocolNames {
+    /// Advertised as the `protocol_version` field of the node's Identify payload,
+    /// not negotiated as a stream protocol — gossipsub and the channel names are
+    /// independent of it. A peer advertising a different value is disconnected.
     pub consensus: String,
     pub discovery_kad: String,
     pub discovery_regres: String,
@@ -206,6 +218,18 @@ impl NetworkIdentity {
     }
 }
 
+/// This structure contains optional application-payload limits for GossipSub topics.
+///
+/// Malachite adds signed-message overhead when it sets the corresponding wire limit. Topics without
+/// a per-topic limit use the global wire limit in [`Config::pubsub_max_size`]. Value sync always uses
+/// the Broadcast protocol, so it has no per-topic GossipSub limit.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PubSubMaxSizePerTopic {
+    pub consensus: Option<usize>,
+    pub proposal_parts: Option<usize>,
+    pub liveness: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen_addr: Multiaddr,
@@ -219,12 +243,83 @@ pub struct Config {
     pub channel_names: ChannelNames,
     pub rpc_max_size: usize,
     pub pubsub_max_size: usize,
+    pub pubsub_max_size_per_topic: PubSubMaxSizePerTopic,
+    pub sync_request_timeout: Duration,
+    pub sync_max_request_size: usize,
+    pub sync_parallel_requests: usize,
     pub enable_consensus: bool,
     pub enable_sync: bool,
     pub protocol_names: ProtocolNames,
 }
 
+/// Errors returned by [`Config::validate_selector`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SelectorError {
+    #[error("discovery selector `score` requires the gossipsub pub-sub protocol")]
+    RequiresGossipSub,
+
+    #[error("discovery selector `score` requires gossipsub peer scoring, set `enable_peer_scoring = true`")]
+    RequiresPeerScoring,
+}
+
+/// This error reports that a per-topic payload limit does not fit the global wire limit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PubSubMaxSizeError {
+    #[error(
+        "pub-sub payload limit for `{field}` is {payload_size} B. Signed-message overhead makes it larger than `pubsub_max_size` of {global} B"
+    )]
+    ExceedsGlobal {
+        field: &'static str,
+        payload_size: usize,
+        global: usize,
+    },
+}
+
 impl Config {
+    /// Validate that the configured discovery selector is supported by the rest of the
+    /// configuration.
+    ///
+    /// [`Selector::Score`] ranks candidates by their gossipsub peer score. Without a
+    /// gossipsub behaviour, or with peer scoring turned off, every peer scores as unknown
+    /// and the selector degrades to picking at random — so the configuration is rejected
+    /// rather than appearing to prioritize peers that it does not.
+    ///
+    /// Only checked when discovery is enabled, since the selector is unused otherwise.
+    pub fn validate_selector(&self) -> Result<(), SelectorError> {
+        if !self.discovery.enabled {
+            return Ok(());
+        }
+
+        match self.discovery.selector {
+            Selector::Kademlia | Selector::Random => return Ok(()),
+            Selector::Score => {}
+        }
+
+        // Gossipsub is only built for a consensus-enabled node using that protocol.
+        if !self.pubsub_protocol.is_gossipsub() || !self.enable_consensus {
+            return Err(SelectorError::RequiresGossipSub);
+        }
+
+        if !self.gossipsub.enable_peer_scoring {
+            return Err(SelectorError::RequiresPeerScoring);
+        }
+
+        Ok(())
+    }
+
+    /// Build the `sync::Config` handed to the libp2p sync behaviour.
+    ///
+    /// Response size still comes from [`Self::rpc_max_size`]. Timeout, request
+    /// size and the parallel-request stream budget come from the operator
+    /// values stored on this config, not from `sync::Config::default()`.
+    pub(crate) fn sync_transport_config(&self) -> sync::Config {
+        sync::Config::default()
+            .with_max_response_size(self.rpc_max_size)
+            .with_request_timeout(self.sync_request_timeout)
+            .with_max_request_size(self.sync_max_request_size)
+            .with_parallel_requests(self.sync_parallel_requests)
+    }
+
     fn apply_to_swarm(&self, cfg: swarm::Config) -> swarm::Config {
         cfg.with_idle_connection_timeout(self.idle_connection_timeout)
     }
@@ -269,6 +364,7 @@ pub enum PersistentPeersOp {
 
 /// Errors that can occur during persistent peer operations
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum PersistentPeerError {
     /// Peer already exists in the persistent peers list (for Add operation)
     #[error("Persistent peer already exists")]
@@ -276,6 +372,18 @@ pub enum PersistentPeerError {
     /// Peer not found in the persistent peers list (for Remove operation)
     #[error("Persistent peer not found")]
     NotFound,
+    /// Address must include a PeerId, for example `/ip4/1.2.3.4/tcp/9000/p2p/12D3KooW...`.
+    #[error(
+        "Persistent peer address {0} must include a PeerId (/p2p/<peer_id>), for example /ip4/1.2.3.4/tcp/9000/p2p/12D3KooW..."
+    )]
+    PeerIdRequired(Multiaddr),
+    /// Two persistent peers use the same transport address with different PeerIds.
+    ///
+    /// The address is the full multiaddr before `/p2p`, not only host and port.
+    #[error(
+        "Ambiguous persistent peer transport address {0}: another persistent peer uses the same address before /p2p with a different PeerId"
+    )]
+    AmbiguousTransportAddress(Multiaddr),
     /// Network is not started
     #[error("Network not started")]
     NetworkStopped,
@@ -298,10 +406,30 @@ pub enum Event {
     Listening(Multiaddr),
     PeerConnected(PeerId),
     PeerDisconnected(PeerId),
-    PeerSyncSubscribed(PeerId),
-    ConsensusMessage(Channel, PeerId, Bytes),
+    PeerSubscribed(PeerId, Channel),
+    PeerUnsubscribed(PeerId, Channel),
+    /// A consensus-channel message.
+    ///
+    /// The first `PeerId` is the delivering neighbor. The `Option` is the
+    /// publisher declared in the message (`message.source`), or `None` when the
+    /// transport carries none. They differ once a message is relayed.
+    ConsensusMessage(Channel, PeerId, Option<PeerId>, Bytes),
     LivenessMessage(Channel, PeerId, Bytes),
     Sync(sync::RawMessage),
+    /// libp2p reported that an outbound sync request to `peer` could not be
+    /// delivered or completed (dial failure, connection closed, libp2p-level
+    /// timeout, etc.).
+    SyncRequestFailed {
+        request_id: OutboundRequestId,
+        peer: PeerId,
+        reason: sync::OutboundFailureReason,
+    },
+    /// libp2p reported that the connection carrying an inbound sync request
+    /// from `peer` closed before a response was sent.
+    SyncInboundRequestFailed {
+        request_id: InboundRequestId,
+        peer: PeerId,
+    },
     /// A validator proof received from a peer (one-way, no response expected).
     ValidatorProofReceived {
         peer_id: PeerId,
@@ -315,6 +443,9 @@ pub enum CtrlMsg {
     Broadcast(Channel, Bytes),
     SyncRequest(PeerId, Bytes, oneshot::Sender<OutboundRequestId>),
     SyncReply(InboundRequestId, Bytes),
+    /// Drop the response channel held for an inbound sync request that will not
+    /// be answered, releasing the peer's inbound stream slot.
+    SyncCancelReply(InboundRequestId),
     UpdateValidatorSet(Vec<ValidatorInfo>),
     /// Validator proof verification result. If Valid, public_key should be Some.
     /// The public_key is stored and used to check validator set membership.
@@ -336,6 +467,9 @@ pub async fn spawn(
     config: Config,
     registry: SharedRegistry,
 ) -> Result<Handle, eyre::Report> {
+    config.validate_selector()?;
+    let persistent_peers = PersistentPeers::try_from_addrs(config.persistent_peers.clone())?;
+
     let mut swarm =
         registry.with_prefix(METRICS_PREFIX, |registry| -> Result<_, eyre::Report> {
             // Pass the libp2p keypair to the behaviour, it is included in the Identify protocol
@@ -387,7 +521,7 @@ pub async fn spawn(
     let mut subscribed_topics = std::collections::HashSet::new();
     if config.enable_consensus {
         for channel in Channel::consensus() {
-            subscribed_topics.insert(channel.as_str(config.channel_names).to_string());
+            subscribed_topics.insert(channel.as_str(&config.channel_names).to_string());
         }
     }
 
@@ -424,9 +558,10 @@ pub async fn spawn(
 
     let state = State::new(
         discovery,
-        config.persistent_peers.clone(),
+        persistent_peers,
         local_node_info,
         network_metrics,
+        config.gossipsub.enable_explicit_peering,
     );
 
     let span = error_span!("network");
@@ -437,6 +572,31 @@ pub async fn spawn(
         tokio::task::spawn(run(config, metrics, state, swarm, rx_ctrl, tx_event).instrument(span));
 
     Ok(Handle::new(peer_id, tx_ctrl, rx_event, task_handle))
+}
+
+/// Scatter sends `Subscribe` only on a peer's first connection. Retry when a
+/// further connection opens (`num_established` includes the new one), so the
+/// announcement can land on a connection other than the first.
+fn sync_subscribe_reannounce_on_open(enable_sync: bool, num_established: u32) -> bool {
+    enable_sync && num_established > 1
+}
+
+/// Scatter does not retry when one connection closes and another remains
+/// (`num_established` is the count still up). Re-announce on a remaining
+/// connection in case the closed connection had not delivered the subscription.
+fn sync_subscribe_reannounce_on_close(enable_sync: bool, num_established: u32) -> bool {
+    enable_sync && num_established > 0
+}
+
+fn reannounce_sync_subscription(
+    swarm: &mut swarm::Swarm<Behaviour>,
+    config: &Config,
+    peer_id: libp2p::PeerId,
+) {
+    let topic = Channel::Sync.to_broadcast_topic(&config.channel_names);
+    if let Some(broadcast) = swarm.behaviour_mut().broadcast.as_mut() {
+        broadcast.announce(&peer_id, topic);
+    }
 }
 
 async fn run(
@@ -460,7 +620,7 @@ async fn run(
             &mut swarm,
             config.pubsub_protocol,
             Channel::consensus(),
-            config.channel_names,
+            &config.channel_names,
         ) {
             error!("Error subscribing to consensus channels: {e}");
             return;
@@ -472,7 +632,7 @@ async fn run(
             &mut swarm,
             PubSubProtocol::Broadcast,
             &[Channel::Sync],
-            config.channel_names,
+            &config.channel_names,
         ) {
             error!("Error subscribing to Sync channel: {e}");
             return;
@@ -480,9 +640,7 @@ async fn run(
     }
 
     // Timer to perform periodic network operations (peer reconnection, metrics updates, etc.)
-    // TODO: Using 1 second for now, for faster reconnection during testing
-    // Maybe adjust via config in the future
-    let mut periodic_timer = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut periodic_timer = tokio::time::interval(PERIODIC_TICK);
     let mut periodic_tick_count: u32 = 0;
 
     loop {
@@ -511,8 +669,12 @@ async fn run(
                 ControlFlow::Continue(())
             }
 
-            Some(ctrl) = rx_ctrl.recv() => {
-                handle_ctrl_msg(&mut swarm, &mut state, &config, ctrl).await
+            ctrl = rx_ctrl.recv() => {
+                match ctrl {
+                    Some(ctrl) => handle_ctrl_msg(&mut swarm, &mut state, &config, ctrl).await,
+                    // Every control handle is gone: nothing can drive or stop the swarm anymore.
+                    None => ControlFlow::Break(()),
+                }
             }
 
             _ = periodic_timer.tick() => {
@@ -524,7 +686,7 @@ async fn run(
                     state.update_peer_info(
                         gossipsub,
                         Channel::consensus(),
-                        config.channel_names,
+                        &config.channel_names,
                     );
                 }
 
@@ -553,12 +715,19 @@ async fn handle_ctrl_msg(
     match msg {
         CtrlMsg::Publish(channel, data) => {
             let msg_size = data.len();
+            let max_size = pubsub::publish_max_payload_size(
+                config.pubsub_protocol,
+                channel,
+                config.pubsub_max_size,
+                config.pubsub_max_size_per_topic,
+            );
             let result = pubsub::publish(
                 swarm,
                 config.pubsub_protocol,
                 channel,
-                config.channel_names,
+                &config.channel_names,
                 data,
+                max_size,
             );
 
             match result {
@@ -576,12 +745,19 @@ async fn handle_ctrl_msg(
             }
 
             let msg_size = data.len();
+            let max_size = pubsub::publish_max_payload_size(
+                PubSubProtocol::Broadcast,
+                channel,
+                config.pubsub_max_size,
+                config.pubsub_max_size_per_topic,
+            );
             let result = pubsub::publish(
                 swarm,
                 PubSubProtocol::Broadcast,
                 channel,
-                config.channel_names,
+                &config.channel_names,
                 data,
+                max_size,
             );
 
             match result {
@@ -628,6 +804,14 @@ async fn handle_ctrl_msg(
             ControlFlow::Continue(())
         }
 
+        CtrlMsg::SyncCancelReply(request_id) => {
+            if state.sync_channels.remove(&request_id).is_some() {
+                debug!(%request_id, "Dropped response channel for Sync request");
+            }
+
+            ControlFlow::Continue(())
+        }
+
         CtrlMsg::UpdateValidatorSet(validators) => {
             // Process the validator set update and get peers that need score updates
             let validator_set = validators.into_iter().collect();
@@ -660,14 +844,21 @@ async fn handle_ctrl_msg(
                 return ControlFlow::Continue(());
             }
 
-            // If signature is valid, store the proof and check validator set membership
+            // If signature is valid, store the proof and check validator set membership.
+            // Close is handled on the swarm loop while this verdict is outstanding;
+            // do not buffer a key for a peer that has already gone.
             if let Some(public_key) = public_key {
-                if let Some(new_score) = state.record_verified_proof(&libp2p_peer_id, public_key) {
-                    set_peer_score(swarm, libp2p_peer_id, new_score);
-                }
+                let connected = swarm.is_connected(&libp2p_peer_id);
+                if connected {
+                    if let Some(new_score) =
+                        state.record_verified_proof(&libp2p_peer_id, public_key)
+                    {
+                        set_peer_score(swarm, libp2p_peer_id, new_score);
+                    }
 
-                // Promote newly verified validator from ephemeral to inbound
-                state.try_prioritize_peer(libp2p_peer_id);
+                    // Promote newly verified validator from ephemeral to inbound
+                    state.try_prioritize_peer(libp2p_peer_id);
+                }
             }
 
             ControlFlow::Continue(())
@@ -685,12 +876,13 @@ async fn handle_ctrl_msg(
                     .sorted_unstable_by(|a, b| a.address.cmp(&b.address))
                     .collect(),
                 persistent_peer_ids: state
-                    .persistent_peer_ids
+                    .persistent_peers
+                    .ids()
                     .iter()
                     .copied()
                     .sorted_unstable()
                     .collect(),
-                persistent_peer_addrs: state.persistent_peer_addrs.clone(),
+                persistent_peer_addrs: state.persistent_peers.addrs(),
             };
 
             if let Err(_s) = reply_to.send(snapshot) {
@@ -702,8 +894,24 @@ async fn handle_ctrl_msg(
 
         CtrlMsg::UpdatePersistentPeers(op, reply_to) => {
             let result = match op {
-                PersistentPeersOp::Add(addr) => state.add_persistent_peer(addr, swarm),
-                PersistentPeersOp::Remove(addr) => state.remove_persistent_peer(addr, swarm),
+                PersistentPeersOp::Add(ref addr) => {
+                    let res = state.add_persistent_peer(addr.clone(), swarm);
+                    if res.is_ok() {
+                        if let Some(ip) = ip_limits::extract_ip(addr) {
+                            swarm.behaviour_mut().ip_limits.add_persistent_ip(ip);
+                        }
+                    }
+                    res
+                }
+                PersistentPeersOp::Remove(ref addr) => {
+                    let res = state.remove_persistent_peer(addr.clone(), swarm);
+                    if res.is_ok() {
+                        if let Some(ip) = ip_limits::extract_ip(addr) {
+                            swarm.behaviour_mut().ip_limits.remove_persistent_ip(ip);
+                        }
+                    }
+                    res
+                }
             };
             if reply_to.send(result).is_err() {
                 error!("Error replying to UpdatePersistentPeers");
@@ -730,51 +938,6 @@ fn set_peer_score(swarm: &mut swarm::Swarm<Behaviour>, peer_id: libp2p::PeerId, 
     if let Some(gossipsub) = swarm.behaviour_mut().gossipsub.as_mut() {
         if gossipsub.set_application_score(&peer_id, score) {
             debug!("Upgraded application score to {score} for peer {peer_id}");
-        }
-    }
-}
-
-/// Add a persistent peer as an explicit peer in gossipsub (if explicit peering is enabled).
-/// A node always sends and forwards messages to its explicit peers, regardless of mesh membership.
-fn add_explicit_peer_to_gossipsub(
-    swarm: &mut swarm::Swarm<Behaviour>,
-    state: &mut State,
-    peer_id: libp2p::PeerId,
-) {
-    let Some(peer_info) = state.peer_info.get_mut(&peer_id) else {
-        return;
-    };
-
-    if peer_info.peer_type.is_persistent() {
-        if let Some(gossipsub) = swarm.behaviour_mut().gossipsub.as_mut() {
-            gossipsub.add_explicit_peer(&peer_id);
-            state
-                .metrics
-                .record_explicit_peer(&peer_id, &peer_info.moniker);
-            peer_info.is_explicit = true;
-            info!("Added persistent peer {peer_id} as explicit peer in gossipsub");
-        }
-    }
-}
-
-/// Remove a persistent peer from explicit peers in gossipsub and mark the metric stale.
-fn remove_explicit_peer_from_gossipsub(
-    swarm: &mut swarm::Swarm<Behaviour>,
-    state: &mut State,
-    peer_id: &libp2p::PeerId,
-) {
-    let Some(peer_info) = state.peer_info.get_mut(peer_id) else {
-        return;
-    };
-
-    if peer_info.peer_type.is_persistent() {
-        if let Some(gossipsub) = swarm.behaviour_mut().gossipsub.as_mut() {
-            gossipsub.remove_explicit_peer(peer_id);
-            state
-                .metrics
-                .mark_explicit_peer_stale(peer_id, &peer_info.moniker);
-            peer_info.is_explicit = false;
-            info!("Removed persistent peer {peer_id} from explicit peers in gossipsub");
         }
     }
 }
@@ -814,14 +977,21 @@ async fn handle_swarm_event(
 
             // Set a low default score immediately for gossipsub mesh formation
             // This will be upgraded later when Identify completes
-            if num_established.get() == 1 {
+            let established = num_established.get();
+            if established == 1 {
                 // Only set score on first connection to this peer
                 set_default_peer_score(swarm, peer_id);
+            }
+
+            if sync_subscribe_reannounce_on_open(config.enable_sync, established) {
+                reannounce_sync_subscription(swarm, config, peer_id);
             }
 
             state
                 .discovery
                 .handle_connection(swarm, peer_id, connection_id, endpoint);
+
+            update_gossipsub_admission(swarm, state, peer_id);
         }
 
         SwarmEvent::OutgoingConnectionError {
@@ -859,14 +1029,17 @@ async fn handle_swarm_event(
 
             if num_established == 0 {
                 // Remove explicit peer before removing peer_info (needs peer_info to exist)
-                if config.gossipsub.enable_explicit_peering {
-                    remove_explicit_peer_from_gossipsub(swarm, state, &peer_id);
-                }
+                state.remove_explicit_peer_from_gossipsub(swarm, &peer_id);
                 if let Some(peer_info) = state.peer_info.remove(&peer_id) {
                     state.metrics.free_slot(&peer_id, &peer_info);
                 }
                 // Also clean up any pending proof (proof verified before Identify completed)
                 state.pending_verified_proofs.remove(&peer_id);
+                // GossipSub ignores a connection from a blacklisted peer, so lift the
+                // blacklist before the peer can reconnect
+                if let Some(gossipsub) = swarm.behaviour_mut().gossipsub.as_mut() {
+                    gossipsub.remove_blacklisted_peer(&peer_id);
+                }
 
                 if let Err(e) = tx_event
                     .send(Event::PeerDisconnected(PeerId::from_libp2p(&peer_id)))
@@ -875,6 +1048,8 @@ async fn handle_swarm_event(
                     error!("Error sending peer disconnected event to handle: {e}");
                     return ControlFlow::Break(());
                 }
+            } else if sync_subscribe_reannounce_on_close(config.enable_sync, num_established) {
+                reannounce_sync_subscription(swarm, config, peer_id);
             }
         }
 
@@ -893,11 +1068,30 @@ async fn handle_swarm_event(
                     info.protocol_version, info.agent_version
                 );
 
+                if let Some(expected) = state.expected_persistent_peer_id(connection_id) {
+                    if expected != peer_id {
+                        warn!(
+                            expected = %expected,
+                            actual = %peer_id,
+                            "Rejecting peer: actual PeerId does not match one from the persistent peer address"
+                        );
+                        let _ = swarm.close_connection(connection_id);
+                        return ControlFlow::Continue(());
+                    }
+                }
+
                 if info.protocol_version == config.protocol_names.consensus {
                     trace!(
                         "Peer {peer_id} is using compatible protocol version: {:?}",
                         info.protocol_version
                     );
+
+                    // Publish the peer's score before discovery runs, since discovery
+                    // selects and extends off the back of this call and ranks candidates
+                    // by score. Scoring the peer afterwards would let it be judged as
+                    // unknown against peers that connected earlier.
+                    let score = state.classify_peer_score(peer_id);
+                    set_peer_score(swarm, peer_id, score);
 
                     let is_already_connected = state.discovery.handle_new_peer(
                         swarm,
@@ -913,10 +1107,9 @@ async fn handle_swarm_event(
                     // Promote high-value peer (validator/persistent) from ephemeral to inbound
                     state.try_prioritize_peer(peer_id);
 
-                    // If enabled, add persistent peers as explicit peers for guaranteed delivery
-                    if config.gossipsub.enable_explicit_peering {
-                        add_explicit_peer_to_gossipsub(swarm, state, peer_id);
-                    }
+                    // Add persistent peers as explicit peers for guaranteed delivery
+                    // (no-op when explicit peering is disabled)
+                    state.add_explicit_peer_to_gossipsub(swarm, peer_id);
 
                     if !is_already_connected {
                         if let Err(e) = tx_event
@@ -928,10 +1121,12 @@ async fn handle_swarm_event(
                         }
                     }
                 } else {
-                    trace!(
-                        "Peer {peer_id} is using incompatible protocol version: {:?}",
-                        info.protocol_version
+                    warn!(
+                        %peer_id,
+                        protocol_version = ?info.protocol_version,
+                        "Incompatible protocol version, disconnecting peer"
                     );
+                    let _ = swarm.disconnect_peer_id(peer_id);
                 }
             }
 
@@ -958,21 +1153,15 @@ async fn handle_swarm_event(
         }
 
         SwarmEvent::Behaviour(NetworkEvent::Broadcast(event)) => {
-            return handle_broadcast_event(
-                event,
-                config.channel_names,
-                config.enable_sync,
-                tx_event,
-            )
-            .await;
+            return handle_broadcast_event(event, config, metrics, swarm, state, tx_event).await;
         }
 
         SwarmEvent::Behaviour(NetworkEvent::Sync(event)) => {
-            return handle_sync_event(event, metrics, swarm, state, tx_event).await;
+            return handle_sync_event(event, state, tx_event).await;
         }
 
         SwarmEvent::Behaviour(NetworkEvent::ValidatorProof(event)) => {
-            return handle_validator_proof_event(event, tx_event).await;
+            return handle_validator_proof_event(event, state, tx_event).await;
         }
 
         SwarmEvent::Behaviour(NetworkEvent::Discovery(network_event)) => {
@@ -987,17 +1176,92 @@ async fn handle_swarm_event(
     ControlFlow::Continue(())
 }
 
+/// Whether messages delivered by `peer` may reach the engine.
+///
+/// Under `persistent_peers_only`, discovery closes a connection from a peer outside
+/// the persistent list as soon as it is established. Messages can still arrive on
+/// that connection before it closes, and must not reach consensus, sync or liveness
+/// handling. GossipSub is also kept from accepting the peer's messages, see
+/// `update_gossipsub_admission`.
+fn admits_messages_from(state: &State, peer: &libp2p::PeerId) -> bool {
+    state.discovery.allows_peer_under_policy(peer)
+}
+
+/// Blacklist `peer` in GossipSub while `persistent_peers_only` does not admit it,
+/// and lift the blacklist once it does.
+///
+/// GossipSub runs without manual validation: it forwards a message and records its
+/// id as seen before the network layer can drop it, so a copy of the same message
+/// from an admitted peer would then be discarded as a duplicate. GossipSub rejects
+/// a message from a blacklisted peer before doing either. It also rejects messages
+/// the peer published that admitted peers relay, until the peer is admitted or its
+/// last connection closes.
+///
+/// Called when a connection to the peer is established. The blacklist is lifted on
+/// the peer's last close.
+fn update_gossipsub_admission(
+    swarm: &mut swarm::Swarm<Behaviour>,
+    state: &State,
+    peer: libp2p::PeerId,
+) {
+    let Some(gossipsub) = swarm.behaviour_mut().gossipsub.as_mut() else {
+        return;
+    };
+
+    if admits_messages_from(state, &peer) {
+        gossipsub.remove_blacklisted_peer(&peer);
+    } else {
+        gossipsub.blacklist_peer(&peer);
+    }
+}
+
+/// Build an event from an inbound GossipSub message.
+///
+/// `propagation_source` is the peer whose connection delivered the frame.
+/// `message.source` is the publisher declared inside the message, absent in
+/// anonymous mode. Both are reported; they differ once a message is relayed.
+fn event_from_gossipsub_message(
+    propagation_source: libp2p::PeerId,
+    message_id: gossipsub::MessageId,
+    message: gossipsub::Message,
+    config: &Config,
+) -> Option<Event> {
+    let Some(channel) = Channel::from_gossipsub_topic_hash(&message.topic, &config.channel_names)
+    else {
+        trace!(
+            "Received message {message_id} from {propagation_source} on different channel: {}",
+            message.topic
+        );
+        return None;
+    };
+
+    let peer_id = PeerId::from_libp2p(&propagation_source);
+    let published_by = message.source.as_ref().map(PeerId::from_libp2p);
+
+    trace!(
+        "Received message {message_id} from {peer_id} on channel {channel} of {} bytes",
+        message.data.len()
+    );
+
+    let payload = Bytes::from(message.data);
+    Some(if channel == Channel::Liveness {
+        Event::LivenessMessage(channel, peer_id, payload)
+    } else {
+        Event::ConsensusMessage(channel, peer_id, published_by, payload)
+    })
+}
+
 async fn handle_gossipsub_event(
     event: gossipsub::Event,
     config: &Config,
     _metrics: &Metrics,
     _swarm: &mut swarm::Swarm<Behaviour>,
-    _state: &mut State,
+    state: &mut State,
     tx_event: &mpsc::Sender<Event>,
 ) -> ControlFlow<()> {
     match event {
         gossipsub::Event::Subscribed { peer_id, topic } => {
-            if !Channel::has_gossipsub_topic(&topic, config.channel_names) {
+            if !Channel::has_gossipsub_topic(&topic, &config.channel_names) {
                 trace!("Peer {peer_id} tried to subscribe to unknown topic: {topic}");
                 return ControlFlow::Continue(());
             }
@@ -1006,7 +1270,7 @@ async fn handle_gossipsub_event(
         }
 
         gossipsub::Event::Unsubscribed { peer_id, topic } => {
-            if !Channel::has_gossipsub_topic(&topic, config.channel_names) {
+            if !Channel::has_gossipsub_topic(&topic, &config.channel_names) {
                 trace!("Peer {peer_id} tried to unsubscribe from unknown topic: {topic}");
                 return ControlFlow::Continue(());
             }
@@ -1015,36 +1279,22 @@ async fn handle_gossipsub_event(
         }
 
         gossipsub::Event::Message {
+            propagation_source,
             message_id,
             message,
-            ..
         } => {
-            let Some(peer_id) = message.source else {
-                return ControlFlow::Continue(());
-            };
-
-            let Some(channel) =
-                Channel::from_gossipsub_topic_hash(&message.topic, config.channel_names)
-            else {
+            if !admits_messages_from(state, &propagation_source) {
                 trace!(
-                    "Received message {message_id} from {peer_id} on different channel: {}",
-                    message.topic
+                    peer = %propagation_source, %message_id,
+                    "Dropping gossip message from peer not admitted under persistent_peers_only"
                 );
-
                 return ControlFlow::Continue(());
-            };
+            }
 
-            trace!(
-                "Received message {message_id} from {peer_id} on channel {channel} of {} bytes",
-                message.data.len()
-            );
-
-            let peer_id = PeerId::from_libp2p(&peer_id);
-
-            let event = if channel == Channel::Liveness {
-                Event::LivenessMessage(channel, peer_id, Bytes::from(message.data))
-            } else {
-                Event::ConsensusMessage(channel, peer_id, Bytes::from(message.data))
+            let Some(event) =
+                event_from_gossipsub_message(propagation_source, message_id, message, config)
+            else {
+                return ControlFlow::Continue(());
             };
 
             if let Err(e) = tx_event.send(event).await {
@@ -1059,7 +1309,7 @@ async fn handle_gossipsub_event(
         } => {
             trace!(
                 "Slow peer detected: {peer_id}, total failed messages: {}",
-                failed_messages.total()
+                failed_messages.priority + failed_messages.non_priority
             );
         }
 
@@ -1073,40 +1323,72 @@ async fn handle_gossipsub_event(
 
 async fn handle_broadcast_event(
     event: broadcast::Event,
-    channel_names: ChannelNames,
-    enable_sync: bool,
+    config: &Config,
+    _metrics: &Metrics,
+    swarm: &mut swarm::Swarm<Behaviour>,
+    state: &mut State,
     tx_event: &mpsc::Sender<Event>,
 ) -> ControlFlow<()> {
+    // Subscribe frames are dropped too: a Sync subscription triggers a status
+    // broadcast to every peer.
+    let sender = match &event {
+        broadcast::Event::Subscribed(peer_id, _)
+        | broadcast::Event::Unsubscribed(peer_id, _)
+        | broadcast::Event::Received(peer_id, _, _) => peer_id,
+    };
+    if !admits_messages_from(state, sender) {
+        trace!(
+            peer = %sender,
+            "Dropping broadcast frame from peer not admitted under persistent_peers_only"
+        );
+        return ControlFlow::Continue(());
+    }
+
     match event {
         broadcast::Event::Subscribed(peer_id, topic) => {
-            let Some(channel) = Channel::from_broadcast_topic(&topic, channel_names) else {
-                trace!("Peer {peer_id} tried to subscribe to unknown topic: {topic:?}");
+            let Some(channel) =
+                pubsub::accepted_broadcast_channel(swarm, &topic, &config.channel_names)
+            else {
+                trace!("Peer {peer_id} subscribed to ignored broadcast topic: {topic:?}");
                 return ControlFlow::Continue(());
             };
 
             trace!("Peer {peer_id} subscribed to {topic:?}");
 
-            if channel == Channel::Sync && enable_sync {
-                let peer_id = PeerId::from_libp2p(&peer_id);
-                if let Err(error) = tx_event.send(Event::PeerSyncSubscribed(peer_id)).await {
-                    error!(%error, "Error sending sync subscription event to handle");
-                    return ControlFlow::Break(());
-                }
+            let peer_id = PeerId::from_libp2p(&peer_id);
+
+            if let Err(e) = tx_event.send(Event::PeerSubscribed(peer_id, channel)).await {
+                error!("Error sending message to handle: {e}");
+                return ControlFlow::Break(());
             }
         }
 
         broadcast::Event::Unsubscribed(peer_id, topic) => {
-            if !Channel::has_broadcast_topic(&topic, channel_names) {
-                trace!("Peer {peer_id} tried to unsubscribe from unknown topic: {topic:?}");
+            let Some(channel) =
+                pubsub::accepted_broadcast_channel(swarm, &topic, &config.channel_names)
+            else {
+                trace!("Peer {peer_id} unsubscribed from ignored broadcast topic: {topic:?}");
                 return ControlFlow::Continue(());
-            }
+            };
 
             trace!("Peer {peer_id} unsubscribed from {topic:?}");
+
+            let peer_id = PeerId::from_libp2p(&peer_id);
+
+            if let Err(e) = tx_event
+                .send(Event::PeerUnsubscribed(peer_id, channel))
+                .await
+            {
+                error!("Error sending message to handle: {e}");
+                return ControlFlow::Break(());
+            }
         }
 
         broadcast::Event::Received(peer_id, topic, message) => {
-            let Some(channel) = Channel::from_broadcast_topic(&topic, channel_names) else {
-                trace!("Received message from {peer_id} on different channel: {topic:?}");
+            let Some(channel) =
+                pubsub::accepted_broadcast_channel(swarm, &topic, &config.channel_names)
+            else {
+                trace!("Received message from {peer_id} on ignored broadcast topic: {topic:?}");
                 return ControlFlow::Continue(());
             };
 
@@ -1117,10 +1399,11 @@ async fn handle_broadcast_event(
 
             let peer_id = PeerId::from_libp2p(&peer_id);
 
+            // Broadcast never relays, so the delivering peer is the publisher.
             let event = if channel == Channel::Liveness {
                 Event::LivenessMessage(channel, peer_id, message)
             } else {
-                Event::ConsensusMessage(channel, peer_id, message)
+                Event::ConsensusMessage(channel, peer_id, Some(peer_id), message)
             };
 
             if let Err(e) = tx_event.send(event).await {
@@ -1135,13 +1418,19 @@ async fn handle_broadcast_event(
 
 async fn handle_sync_event(
     event: sync::Event,
-    _metrics: &Metrics,
-    _swarm: &mut swarm::Swarm<Behaviour>,
     state: &mut State,
     tx_event: &mpsc::Sender<Event>,
 ) -> ControlFlow<()> {
     match event {
         sync::Event::Message { peer, message, .. } => {
+            if !admits_messages_from(state, &peer) {
+                trace!(
+                    %peer,
+                    "Dropping sync message from peer not admitted under persistent_peers_only"
+                );
+                return ControlFlow::Continue(());
+            }
+
             match message {
                 libp2p::request_response::Message::Request {
                     request_id,
@@ -1186,7 +1475,27 @@ async fn handle_sync_event(
 
         sync::Event::ResponseSent { .. } => ControlFlow::Continue(()),
 
-        sync::Event::OutboundFailure { .. } => ControlFlow::Continue(()),
+        sync::Event::OutboundFailure {
+            request_id,
+            peer,
+            error,
+            ..
+        } => {
+            debug!(%request_id, %peer, ?error, "Outbound sync request failed");
+            let reason = outbound_failure_reason(&error);
+            if let Err(e) = tx_event
+                .send(Event::SyncRequestFailed {
+                    request_id,
+                    peer: PeerId::from_libp2p(&peer),
+                    reason,
+                })
+                .await
+            {
+                error!("Error sending sync request failure to handle: {e}");
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
 
         sync::Event::InboundFailure {
             request_id,
@@ -1196,17 +1505,55 @@ async fn handle_sync_event(
         } => {
             debug!(%request_id, %peer, ?error, "Inbound sync request failed");
             state.sync_channels.remove(&request_id);
+
+            if !matches!(
+                error,
+                libp2p::request_response::InboundFailure::ConnectionClosed
+            ) {
+                return ControlFlow::Continue(());
+            }
+
+            if let Err(e) = tx_event
+                .send(Event::SyncInboundRequestFailed {
+                    request_id,
+                    peer: PeerId::from_libp2p(&peer),
+                })
+                .await
+            {
+                error!("Error sending inbound sync request failure to handle: {e}");
+                return ControlFlow::Break(());
+            }
+
             ControlFlow::Continue(())
         }
     }
 }
 
+fn outbound_failure_reason(
+    error: &libp2p::request_response::OutboundFailure,
+) -> sync::OutboundFailureReason {
+    use libp2p::request_response::OutboundFailure;
+    match error {
+        OutboundFailure::DialFailure => sync::OutboundFailureReason::DialFailure,
+        OutboundFailure::ConnectionClosed => sync::OutboundFailureReason::ConnectionClosed,
+        OutboundFailure::Timeout => sync::OutboundFailureReason::Timeout,
+        OutboundFailure::UnsupportedProtocols => sync::OutboundFailureReason::UnsupportedProtocols,
+        OutboundFailure::Io(_) => sync::OutboundFailureReason::Io,
+    }
+}
+
 async fn handle_validator_proof_event(
     event: validator_proof::Event,
+    state: &mut State,
     tx_event: &mpsc::Sender<Event>,
 ) -> ControlFlow<()> {
     match event {
         validator_proof::Event::ProofReceived { peer, proof_bytes } => {
+            if !admits_messages_from(state, &peer) {
+                trace!(%peer, "Dropping validator proof from peer not admitted under persistent_peers_only");
+                return ControlFlow::Continue(());
+            }
+
             // Forward to engine for verification
             if let Err(e) = tx_event
                 .send(Event::ValidatorProofReceived {
@@ -1231,12 +1578,6 @@ async fn handle_validator_proof_event(
             debug!(%peer, %error, "Failed to send validator proof");
             ControlFlow::Continue(())
         }
-
-        validator_proof::Event::ProofReceiveFailed { .. } => {
-            // This is handled directly by behaviour (closes connection via ToSwarm::CloseConnection)
-            // and should never be emitted as an event to the swarm
-            unreachable!("ProofReceiveFailed is handled by behaviour, not emitted")
-        }
     }
 }
 
@@ -1258,39 +1599,181 @@ impl PeerIdExt for PeerId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tests::{
+        test_inbound_request_id, test_response_channel, test_state,
+        test_state_persistent_peers_only,
+    };
+    use libp2p::request_response::InboundFailure;
+
+    fn selector_config(
+        discovery_enabled: bool,
+        selector: Selector,
+        pubsub_protocol: PubSubProtocol,
+        enable_peer_scoring: bool,
+    ) -> Config {
+        let mut discovery = DiscoveryConfig::new(discovery_enabled);
+        discovery.set_selector(selector);
+
+        Config {
+            listen_addr: Multiaddr::empty(),
+            persistent_peers: vec![],
+            persistent_peers_only: false,
+            discovery,
+            idle_connection_timeout: Duration::from_secs(60),
+            transport: TransportProtocol::Tcp,
+            gossipsub: GossipSubConfig {
+                enable_peer_scoring,
+                ..Default::default()
+            },
+            pubsub_protocol,
+            channel_names: ChannelNames::default(),
+            rpc_max_size: 10 * 1024 * 1024,
+            pubsub_max_size: 4 * 1024 * 1024,
+            pubsub_max_size_per_topic: Default::default(),
+            sync_request_timeout: Duration::from_secs(10),
+            sync_max_request_size: 1024 * 1024,
+            sync_parallel_requests: 5,
+            enable_consensus: true,
+            enable_sync: false,
+            protocol_names: ProtocolNames::default(),
+        }
+    }
+
+    #[test]
+    fn sync_transport_config_uses_the_operator_limits() {
+        let mut config = selector_config(false, Selector::Random, PubSubProtocol::GossipSub, false);
+        config.rpc_max_size = 3 * 1024 * 1024;
+        config.sync_request_timeout = Duration::from_secs(1);
+        config.sync_max_request_size = 2048;
+        config.sync_parallel_requests = 7;
+
+        let sync = config.sync_transport_config();
+        assert_eq!(sync.max_response_size, 3 * 1024 * 1024);
+        assert_eq!(sync.request_timeout, Duration::from_secs(1));
+        assert_eq!(sync.max_request_size, 2048);
+        assert_eq!(sync.parallel_requests, 7);
+    }
+
+    #[test]
+    fn score_selector_requires_peer_scoring() {
+        let config = selector_config(true, Selector::Score, PubSubProtocol::GossipSub, false);
+
+        assert_eq!(
+            config.validate_selector(),
+            Err(SelectorError::RequiresPeerScoring)
+        );
+    }
+
+    #[test]
+    fn score_selector_requires_gossipsub() {
+        let config = selector_config(true, Selector::Score, PubSubProtocol::Broadcast, true);
+
+        assert_eq!(
+            config.validate_selector(),
+            Err(SelectorError::RequiresGossipSub)
+        );
+    }
+
+    #[test]
+    fn score_selector_requires_consensus_to_be_enabled() {
+        // Gossipsub is only built for a consensus-enabled node, so a sync-only node has
+        // no scores to rank by.
+        let mut config = selector_config(true, Selector::Score, PubSubProtocol::GossipSub, true);
+        config.enable_consensus = false;
+
+        assert_eq!(
+            config.validate_selector(),
+            Err(SelectorError::RequiresGossipSub)
+        );
+    }
+
+    #[test]
+    fn score_selector_accepted_with_peer_scoring() {
+        let config = selector_config(true, Selector::Score, PubSubProtocol::GossipSub, true);
+
+        assert_eq!(config.validate_selector(), Ok(()));
+    }
+
+    #[test]
+    fn score_selector_unchecked_when_discovery_is_disabled() {
+        // The selector is unused without discovery, so the default configuration keeps
+        // starting even though peer scoring is off by default.
+        let config = selector_config(false, Selector::Score, PubSubProtocol::GossipSub, false);
+
+        assert_eq!(config.validate_selector(), Ok(()));
+    }
+
+    #[test]
+    fn other_selectors_do_not_require_peer_scoring() {
+        for selector in [Selector::Kademlia, Selector::Random] {
+            let config = selector_config(true, selector, PubSubProtocol::GossipSub, false);
+
+            assert_eq!(config.validate_selector(), Ok(()));
+        }
+    }
+
+    /// Build an `InboundFailure` sync event for `request_id`.
+    fn inbound_failure_event(request_id: InboundRequestId, error: InboundFailure) -> sync::Event {
+        sync::Event::InboundFailure {
+            peer: libp2p::PeerId::random(),
+            connection_id: libp2p::swarm::ConnectionId::new_unchecked(0),
+            request_id,
+            error,
+        }
+    }
 
     #[tokio::test]
-    async fn sync_subscription_notifies_the_engine_without_identify() {
+    async fn handle_sync_event_reports_inbound_connection_closed() {
         let (tx_event, mut rx_event) = mpsc::channel::<Event>(1);
-        let peer = libp2p::PeerId::random();
-        let channel_names = ChannelNames::default();
-        let topic = Channel::Sync.to_broadcast_topic(channel_names);
+        let mut state = test_state();
+        let request_id = test_inbound_request_id(1);
 
-        let disabled = handle_broadcast_event(
-            broadcast::Event::Subscribed(peer, topic),
-            channel_names,
-            false,
+        let result = handle_sync_event(
+            inbound_failure_event(request_id, InboundFailure::ConnectionClosed),
+            &mut state,
             &tx_event,
         )
         .await;
-        assert!(matches!(disabled, ControlFlow::Continue(())));
-        assert!(matches!(
-            rx_event.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(result, ControlFlow::Continue(())));
 
-        let enabled = handle_broadcast_event(
-            broadcast::Event::Subscribed(peer, topic),
-            channel_names,
-            true,
+        let forwarded = rx_event.recv().await.expect("event forwarded to engine");
+        match forwarded {
+            Event::SyncInboundRequestFailed {
+                request_id: forwarded_id,
+                ..
+            } => assert_eq!(forwarded_id, request_id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_sync_event_does_not_report_inbound_timeout() {
+        let (tx_event, mut rx_event) = mpsc::channel::<Event>(1);
+        let mut state = test_state();
+
+        let result = handle_sync_event(
+            inbound_failure_event(test_inbound_request_id(1), InboundFailure::Timeout),
+            &mut state,
             &tx_event,
         )
         .await;
-        assert!(matches!(enabled, ControlFlow::Continue(())));
-        assert!(matches!(
-            rx_event.try_recv(),
-            Ok(Event::PeerSyncSubscribed(peer_id)) if peer_id == PeerId::from_libp2p(&peer)
-        ));
+        assert!(matches!(result, ControlFlow::Continue(())));
+        assert!(rx_event.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_sync_event_breaks_when_event_receiver_dropped() {
+        let (tx_event, rx_event) = mpsc::channel::<Event>(1);
+        drop(rx_event);
+        let mut state = test_state();
+
+        let result = handle_sync_event(
+            inbound_failure_event(test_inbound_request_id(1), InboundFailure::ConnectionClosed),
+            &mut state,
+            &tx_event,
+        )
+        .await;
+        assert!(matches!(result, ControlFlow::Break(())));
     }
 
     #[tokio::test]
@@ -1303,7 +1786,7 @@ mod tests {
             proof_bytes: Bytes::new(),
         };
 
-        let result = handle_validator_proof_event(event, &tx_event).await;
+        let result = handle_validator_proof_event(event, &mut test_state(), &tx_event).await;
         assert!(matches!(result, ControlFlow::Break(())));
     }
 
@@ -1317,7 +1800,7 @@ mod tests {
             proof_bytes: Bytes::from_static(b"proof"),
         };
 
-        let result = handle_validator_proof_event(event, &tx_event).await;
+        let result = handle_validator_proof_event(event, &mut test_state(), &tx_event).await;
         assert!(matches!(result, ControlFlow::Continue(())));
 
         let forwarded = rx_event.recv().await.expect("event forwarded to engine");
@@ -1331,5 +1814,498 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sync_subscribe_reannounce_skips_when_sync_is_disabled() {
+        assert!(!sync_subscribe_reannounce_on_open(false, 2));
+        assert!(!sync_subscribe_reannounce_on_close(false, 1));
+    }
+
+    #[test]
+    fn sync_subscribe_reannounce_skips_the_first_and_last_connection() {
+        assert!(!sync_subscribe_reannounce_on_open(true, 1));
+        assert!(!sync_subscribe_reannounce_on_close(true, 0));
+    }
+
+    #[test]
+    fn sync_subscribe_reannounce_retries_while_another_connection_remains() {
+        assert!(sync_subscribe_reannounce_on_open(true, 2));
+        assert!(sync_subscribe_reannounce_on_close(true, 1));
+    }
+
+    fn gossip_message(
+        topic: gossipsub::TopicHash,
+        source: Option<libp2p::PeerId>,
+    ) -> gossipsub::Message {
+        gossipsub::Message {
+            source,
+            data: b"part".to_vec(),
+            sequence_number: Some(1),
+            topic,
+        }
+    }
+
+    #[test]
+    fn gossip_event_uses_propagation_source_not_declared_source() {
+        let config = selector_config(false, Selector::Random, PubSubProtocol::GossipSub, false);
+        let deliverer = libp2p::PeerId::random();
+        let declared = libp2p::PeerId::random();
+        let topic = Channel::ProposalParts
+            .to_gossipsub_topic(&config.channel_names)
+            .hash();
+
+        let event = event_from_gossipsub_message(
+            deliverer,
+            gossipsub::MessageId::new(b"id"),
+            gossip_message(topic, Some(declared)),
+            &config,
+        )
+        .expect("known topic");
+
+        match event {
+            Event::ConsensusMessage(Channel::ProposalParts, from, published_by, data) => {
+                assert_eq!(from, PeerId::from_libp2p(&deliverer));
+                assert_ne!(from, PeerId::from_libp2p(&declared));
+                assert_eq!(published_by, Some(PeerId::from_libp2p(&declared)));
+                assert_eq!(data.as_ref(), b"part");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gossip_event_attributes_anonymous_message_to_deliverer() {
+        let config = selector_config(false, Selector::Random, PubSubProtocol::GossipSub, false);
+        let deliverer = libp2p::PeerId::random();
+        let topic = Channel::Consensus
+            .to_gossipsub_topic(&config.channel_names)
+            .hash();
+
+        let event = event_from_gossipsub_message(
+            deliverer,
+            gossipsub::MessageId::new(b"anon"),
+            gossip_message(topic, None),
+            &config,
+        )
+        .expect("known topic");
+
+        match event {
+            Event::ConsensusMessage(Channel::Consensus, from, published_by, data) => {
+                assert_eq!(from, PeerId::from_libp2p(&deliverer));
+                assert_eq!(published_by, None);
+                assert_eq!(data.as_ref(), b"part");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// A persistent peer pinned by peer id, and the address that pins it.
+    fn pinned_persistent_peer() -> (libp2p::PeerId, Multiaddr) {
+        let peer = libp2p::PeerId::random();
+        let addr = format!("/ip4/10.0.0.1/tcp/26656/p2p/{peer}")
+            .parse()
+            .unwrap();
+        (peer, addr)
+    }
+
+    fn test_swarm(config: &Config) -> swarm::Swarm<Behaviour> {
+        let identity =
+            NetworkIdentity::new("test-node".to_string(), Keypair::generate_ed25519(), None);
+        let mut registry = malachitebft_metrics::Registry::default();
+        let behaviour =
+            Behaviour::new_with_metrics(config, &identity, &mut registry).expect("behaviour");
+
+        SwarmBuilder::with_existing_identity(identity.keypair.clone())
+            .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::new(),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )
+            .expect("tcp transport")
+            .with_behaviour(|_| behaviour)
+            .expect("behaviour")
+            .with_swarm_config(|cfg| config.apply_to_swarm(cfg))
+            .build()
+    }
+
+    /// A node subscribed to the Consensus channel, and the address it listens on.
+    async fn listening_node(config: &Config) -> (swarm::Swarm<Behaviour>, Multiaddr) {
+        let mut swarm = test_swarm(config);
+        pubsub::subscribe(
+            &mut swarm,
+            PubSubProtocol::GossipSub,
+            &[Channel::Consensus],
+            &config.channel_names,
+        )
+        .expect("subscribe");
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .expect("listen");
+
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                return (swarm, address);
+            }
+        }
+    }
+
+    /// A peer that speaks GossipSub only, so it never identifies.
+    fn gossipsub_peer(keypair: Keypair) -> swarm::Swarm<gossipsub::Behaviour> {
+        SwarmBuilder::with_existing_identity(keypair)
+            .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::new(),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )
+            .expect("tcp transport")
+            .with_behaviour(|key| {
+                gossipsub::Behaviour::new(
+                    gossipsub::MessageAuthenticity::Signed(key.clone()),
+                    gossipsub::Config::default(),
+                )
+                .expect("gossipsub")
+            })
+            .expect("behaviour")
+            .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
+            .build()
+    }
+
+    /// The topic a remote peer subscribed to, if `event` reports one.
+    fn subscribed_topic(event: SwarmEvent<gossipsub::Event>) -> Option<gossipsub::TopicHash> {
+        match event {
+            SwarmEvent::Behaviour(gossipsub::Event::Subscribed { topic, .. }) => Some(topic),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn gossip_message_from_peer_outside_persistent_list_is_dropped() {
+        let config = selector_config(false, Selector::Random, PubSubProtocol::GossipSub, false);
+        let mut swarm = test_swarm(&config);
+        let mut registry = malachitebft_metrics::Registry::default();
+        let metrics = Metrics::new(&mut registry);
+        let (persistent, addr) = pinned_persistent_peer();
+        let mut state = test_state_persistent_peers_only(vec![addr]);
+        let (tx_event, mut rx_event) = mpsc::channel::<Event>(2);
+        let topic = Channel::Consensus
+            .to_gossipsub_topic(&config.channel_names)
+            .hash();
+
+        for source in [libp2p::PeerId::random(), persistent] {
+            let event = gossipsub::Event::Message {
+                propagation_source: source,
+                message_id: gossipsub::MessageId::new(b"id"),
+                message: gossip_message(topic.clone(), Some(source)),
+            };
+            let result =
+                handle_gossipsub_event(event, &config, &metrics, &mut swarm, &mut state, &tx_event)
+                    .await;
+            assert!(matches!(result, ControlFlow::Continue(())));
+        }
+
+        match rx_event.try_recv() {
+            Ok(Event::ConsensusMessage(Channel::Consensus, from, _, _)) => {
+                assert_eq!(from, PeerId::from_libp2p(&persistent));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            rx_event.try_recv().is_err(),
+            "a message from a peer outside the persistent list must not reach the engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_frames_from_peer_outside_persistent_list_are_dropped() {
+        let mut config = selector_config(false, Selector::Random, PubSubProtocol::GossipSub, false);
+        config.enable_sync = true;
+        let mut swarm = test_swarm(&config);
+        pubsub::subscribe(
+            &mut swarm,
+            PubSubProtocol::Broadcast,
+            &[Channel::Sync],
+            &config.channel_names,
+        )
+        .expect("subscribe");
+        let mut registry = malachitebft_metrics::Registry::default();
+        let metrics = Metrics::new(&mut registry);
+        let (persistent, addr) = pinned_persistent_peer();
+        let mut state = test_state_persistent_peers_only(vec![addr]);
+        let (tx_event, mut rx_event) = mpsc::channel::<Event>(4);
+        let topic = Channel::Sync.to_broadcast_topic(&config.channel_names);
+        let outsider = libp2p::PeerId::random();
+
+        for event in [
+            broadcast::Event::Subscribed(outsider, topic),
+            broadcast::Event::Received(outsider, topic, Bytes::from_static(b"status")),
+            broadcast::Event::Received(persistent, topic, Bytes::from_static(b"status")),
+        ] {
+            let result =
+                handle_broadcast_event(event, &config, &metrics, &mut swarm, &mut state, &tx_event)
+                    .await;
+            assert!(matches!(result, ControlFlow::Continue(())));
+        }
+
+        match rx_event.try_recv() {
+            Ok(Event::ConsensusMessage(Channel::Sync, from, _, _)) => {
+                assert_eq!(from, PeerId::from_libp2p(&persistent));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            rx_event.try_recv().is_err(),
+            "neither the subscription nor the frame of a peer outside the persistent list may reach the engine"
+        );
+    }
+
+    fn sync_request_from(peer: libp2p::PeerId, id: u64) -> sync::Event {
+        sync::Event::Message {
+            peer,
+            connection_id: libp2p::swarm::ConnectionId::new_unchecked(0),
+            message: libp2p::request_response::Message::Request {
+                request_id: test_inbound_request_id(id),
+                request: sync::RawRequest(Bytes::from_static(b"request")),
+                channel: test_response_channel(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_request_from_peer_outside_persistent_list_is_dropped() {
+        let (persistent, addr) = pinned_persistent_peer();
+        let mut state = test_state_persistent_peers_only(vec![addr]);
+        let (tx_event, mut rx_event) = mpsc::channel::<Event>(2);
+
+        let outsider = libp2p::PeerId::random();
+        let result = handle_sync_event(sync_request_from(outsider, 1), &mut state, &tx_event).await;
+        assert!(matches!(result, ControlFlow::Continue(())));
+        assert!(
+            rx_event.try_recv().is_err(),
+            "a request from a peer outside the persistent list must not reach the engine"
+        );
+        assert!(
+            state.sync_channels.is_empty(),
+            "no response channel is kept for a dropped request"
+        );
+
+        let result =
+            handle_sync_event(sync_request_from(persistent, 2), &mut state, &tx_event).await;
+        assert!(matches!(result, ControlFlow::Continue(())));
+        match rx_event.try_recv() {
+            Ok(Event::Sync(sync::RawMessage::Request { peer, .. })) => {
+                assert_eq!(peer, PeerId::from_libp2p(&persistent));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(state.sync_channels.len(), 1);
+    }
+
+    fn proof_from(peer: libp2p::PeerId) -> validator_proof::Event {
+        validator_proof::Event::ProofReceived {
+            peer,
+            proof_bytes: Bytes::from_static(b"proof"),
+        }
+    }
+
+    #[tokio::test]
+    async fn validator_proof_from_peer_outside_persistent_list_is_dropped() {
+        let (persistent, addr) = pinned_persistent_peer();
+        let mut state = test_state_persistent_peers_only(vec![addr]);
+        let (tx_event, mut rx_event) = mpsc::channel::<Event>(2);
+        let outsider = libp2p::PeerId::random();
+
+        for peer in [outsider, persistent] {
+            let result =
+                handle_validator_proof_event(proof_from(peer), &mut state, &tx_event).await;
+            assert!(matches!(result, ControlFlow::Continue(())));
+        }
+
+        match rx_event.try_recv() {
+            Ok(Event::ValidatorProofReceived { peer_id, .. }) => {
+                assert_eq!(peer_id, PeerId::from_libp2p(&persistent));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            rx_event.try_recv().is_err(),
+            "a proof from a peer outside the persistent list must not reach the engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn gossipsub_rejects_messages_from_peer_outside_persistent_list() {
+        let config = selector_config(false, Selector::Random, PubSubProtocol::GossipSub, false);
+        let (mut swarm, node_addr) = listening_node(&config).await;
+        let mut registry = malachitebft_metrics::Registry::default();
+        let metrics = Metrics::new(&mut registry);
+        let (_, addr) = pinned_persistent_peer();
+        let mut state = test_state_persistent_peers_only(vec![addr]);
+        let (tx_event, _rx_event) = mpsc::channel::<Event>(16);
+        let consensus = Channel::Consensus.to_gossipsub_topic(&config.channel_names);
+        let barrier = Channel::Liveness.to_gossipsub_topic(&config.channel_names);
+
+        let mut outsider = gossipsub_peer(Keypair::generate_ed25519());
+        let outsider_id = *outsider.local_peer_id();
+        outsider.dial(node_addr).expect("dial");
+        let held_id = libp2p::swarm::ConnectionId::new_unchecked(usize::MAX);
+
+        let run = async {
+            loop {
+                tokio::select! {
+                    event = swarm.select_next_some() => match event {
+                        // Discovery closes the outsider's connection as it opens. Give it a
+                        // connection id that does not exist so the close misses and the
+                        // connection stays open, as in the window before a real close lands.
+                        SwarmEvent::ConnectionEstablished {
+                            peer_id,
+                            endpoint,
+                            num_established,
+                            concurrent_dial_errors,
+                            established_in,
+                            ..
+                        } if peer_id == outsider_id => {
+                            let held = SwarmEvent::ConnectionEstablished {
+                                peer_id,
+                                connection_id: held_id,
+                                endpoint,
+                                num_established,
+                                concurrent_dial_errors,
+                                established_in,
+                            };
+                            let result = handle_swarm_event(
+                                held, &config, &metrics, &mut swarm, &mut state, &tx_event,
+                            )
+                            .await;
+                            assert!(matches!(result, ControlFlow::Continue(())));
+                        }
+                        SwarmEvent::Behaviour(NetworkEvent::GossipSub(gossipsub::Event::Message {
+                            propagation_source,
+                            ..
+                        })) if propagation_source == outsider_id => {
+                            panic!("GossipSub accepted the outsider's message");
+                        }
+                        // The outsider subscribes after it publishes, on the same stream, so
+                        // GossipSub has handled the message by the time the subscription arrives.
+                        SwarmEvent::Behaviour(NetworkEvent::GossipSub(gossipsub::Event::Subscribed {
+                            peer_id,
+                            topic,
+                        })) if peer_id == outsider_id && topic == barrier.hash() => return,
+                        _ => {}
+                    },
+                    event = outsider.select_next_some() => {
+                        if subscribed_topic(event) == Some(consensus.hash()) {
+                            outsider
+                                .behaviour_mut()
+                                .publish(consensus.clone(), b"outsider".to_vec())
+                                .expect("publish");
+                            outsider.behaviour_mut().subscribe(&barrier).expect("subscribe");
+                        }
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the outsider's subscription arrives after its message");
+    }
+
+    #[tokio::test]
+    async fn peer_added_after_rejection_gets_gossip_on_its_next_connection() {
+        let config = selector_config(false, Selector::Random, PubSubProtocol::GossipSub, false);
+        let (mut swarm, node_addr) = listening_node(&config).await;
+        let mut registry = malachitebft_metrics::Registry::default();
+        let metrics = Metrics::new(&mut registry);
+        let mut state = test_state_persistent_peers_only(vec![]);
+        let (tx_event, mut rx_event) = mpsc::channel::<Event>(16);
+        let consensus = Channel::Consensus.to_gossipsub_topic(&config.channel_names);
+        let keypair = Keypair::generate_ed25519();
+        let peer_id = keypair.public().to_peer_id();
+
+        // Not on the persistent list yet: the node rejects the connection and
+        // blacklists the peer in GossipSub until the connection closes.
+        let mut rejected = gossipsub_peer(keypair.clone());
+        rejected.dial(node_addr).expect("dial");
+        let reject = async {
+            loop {
+                tokio::select! {
+                    event = swarm.select_next_some() => {
+                        let closed = matches!(
+                            &event,
+                            SwarmEvent::ConnectionClosed { peer_id: p, .. } if *p == peer_id
+                        );
+                        let result = handle_swarm_event(
+                            event, &config, &metrics, &mut swarm, &mut state, &tx_event,
+                        )
+                        .await;
+                        assert!(matches!(result, ControlFlow::Continue(())));
+                        if closed {
+                            return;
+                        }
+                    }
+                    _ = rejected.select_next_some() => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), reject)
+            .await
+            .expect("the node closes the rejected connection");
+        drop(rejected);
+
+        // A fresh swarm with the same identity, so the peer keeps nothing from the
+        // first connection: it only learns the node's subscriptions if GossipSub
+        // sends them on this connection.
+        let mut admitted = gossipsub_peer(keypair);
+        admitted
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .expect("listen");
+        let peer_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = admitted.select_next_some().await {
+                break address.with(libp2p::multiaddr::Protocol::P2p(peer_id));
+            }
+        };
+
+        // Add the peer the way the handle does. That also exempts its IP from the
+        // reconnect throttle, and the node dials the peer.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let op = CtrlMsg::UpdatePersistentPeers(PersistentPeersOp::Add(peer_addr), reply_tx);
+        let result = handle_ctrl_msg(&mut swarm, &mut state, &config, op).await;
+        assert!(matches!(result, ControlFlow::Continue(())));
+        reply_rx.await.expect("reply").expect("add persistent peer");
+
+        let run = async {
+            loop {
+                tokio::select! {
+                    event = swarm.select_next_some() => {
+                        let result = handle_swarm_event(
+                            event, &config, &metrics, &mut swarm, &mut state, &tx_event,
+                        )
+                        .await;
+                        assert!(matches!(result, ControlFlow::Continue(())));
+                    }
+                    event = admitted.select_next_some() => {
+                        if subscribed_topic(event) == Some(consensus.hash()) {
+                            admitted
+                                .behaviour_mut()
+                                .publish(consensus.clone(), b"admitted".to_vec())
+                                .expect("publish");
+                        }
+                    }
+                    Some(event) = rx_event.recv() => {
+                        if let Event::ConsensusMessage(Channel::Consensus, from, _, _) = event {
+                            assert_eq!(from, PeerId::from_libp2p(&peer_id));
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the node sends its subscriptions on the peer's next connection");
     }
 }

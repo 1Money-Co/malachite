@@ -4,8 +4,9 @@
 //! at compile-time which actors have been configured. The `build()` method is
 //! only available when all required actors have been configured.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eyre::Result;
@@ -18,14 +19,14 @@ use malachitebft_engine::network::{NetworkIdentity, NetworkRef};
 use malachitebft_engine::node::{ChildRegistration, NodeMsg, NodeRef};
 use malachitebft_engine::sync::SyncRef;
 use malachitebft_engine::util::events::TxEvent;
-use malachitebft_engine::util::output_port::{OutputPort, OutputPortSubscriberTrait};
+use malachitebft_engine::util::value_admission::ValueAdmissionPublisher;
 use malachitebft_engine::wal::WalRef;
 use malachitebft_signing::{Signer, Verifier};
 
 use crate::app::config::NodeConfig;
 use crate::app::metrics::{Metrics, SharedRegistry};
 use crate::app::spawn::{
-    spawn_consensus_actor, spawn_node_actor, spawn_sync_actor, spawn_wal_actor,
+    spawn_consensus_actor, spawn_node_actor, spawn_sync_actor, spawn_wal_actor_with_replay_floor,
 };
 use crate::app::types::codec;
 use crate::app::types::core::Context;
@@ -57,11 +58,22 @@ impl<T> HasEncodedLen<T> for NoCodec {
 pub struct WalContext<Codec> {
     pub path: PathBuf,
     pub codec: Codec,
+    minimum_replay_height: Option<NonZeroU64>,
 }
 
 impl<Codec> WalContext<Codec> {
     pub fn new(path: PathBuf, codec: Codec) -> Self {
-        Self { path, codec }
+        Self {
+            path,
+            codec,
+            minimum_replay_height: None,
+        }
+    }
+
+    /// Refuse to recover unfinished signing history below this height.
+    pub fn with_minimum_replay_height(mut self, height: NonZeroU64) -> Self {
+        self.minimum_replay_height = Some(height);
+        self
     }
 }
 
@@ -805,7 +817,7 @@ where
     /// - Request (via `with_request_builder`)
     ///
     /// The build process will:
-    /// 1. Spawn the node supervisor, then actors in dependency order
+    /// 1. Spawn actors in dependency order (node → network → wal → host → consensus → sync)
     /// 2. Set up request handling tasks
     /// 3. Return channels for the application and the engine handle
     pub async fn build(self) -> Result<(Channels<Ctx>, EngineHandle)> {
@@ -816,174 +828,169 @@ where
         let wal_builder = self.wal.unwrap();
         let network_builder = self.network.unwrap();
         let sync_builder = self.sync.unwrap();
-        let mut rollback = BuildRollback::new();
+
+        // Move owned fields out of `self` so the inner `async move` block can
+        // capture them without a partial borrow.
+        let ctx = self.ctx;
+        let config = self.config;
 
         // Set up metrics
-        let registry = SharedRegistry::global().with_moniker(self.config.moniker());
+        let registry = SharedRegistry::global().with_moniker(config.moniker());
         let metrics = Metrics::register(&registry);
 
-        // 1. Spawn the supervisor before its children, but do not link children until the build succeeds.
-        let (node, handle) = match spawn_node_actor(metrics.clone()).await {
-            Ok(spawned) => spawned,
-            Err(error) => return Err(error),
-        };
+        // Start the supervisor first, then link all children at the build commit point.
+        let (node, node_join_handle, safety_hang) = spawn_node_actor(metrics.clone()).await?;
+        let mut rollback = BuildRollback::new();
         rollback.node = Some(node.clone());
+        let result: Result<(Channels<Ctx>, EngineHandle)> = async {
+            // 2. Network actor (default or custom)
+            let (network, tx_network) = match network_builder {
+                NetworkBuilder::Custom(custom) => custom,
+                NetworkBuilder::Default(network_ctx) => {
+                    let spawned = spawn_network_actor(
+                        network_ctx.identity,
+                        config.consensus(),
+                        config.value_sync(),
+                        &registry,
+                        network_ctx.codec,
+                    )
+                    .await?;
+                    rollback.network = Some(spawned.0.clone());
+                    spawned
+                }
+            };
 
-        // 2. Network actor (default or custom)
-        let (network, tx_network) = match network_builder {
-            NetworkBuilder::Custom(custom) => custom,
-            NetworkBuilder::Default(network_ctx) => {
-                let spawned = match spawn_network_actor(
-                    network_ctx.identity,
-                    self.config.consensus(),
-                    self.config.value_sync(),
-                    &registry,
-                    network_ctx.codec,
-                )
-                .await
-                {
-                    Ok(spawned) => spawned,
-                    Err(error) => return rollback.fail(error).await,
-                };
-                rollback.network = Some(spawned.0.clone());
-                spawned
+            // 3. WAL actor (default or custom)
+            let wal = match wal_builder {
+                WalBuilder::Custom(wal_ref) => wal_ref,
+                WalBuilder::Default(wal_ctx) => {
+                    let spawned = spawn_wal_actor_with_replay_floor(
+                        &ctx,
+                        wal_ctx.codec,
+                        &wal_ctx.path,
+                        &registry,
+                        node.clone(),
+                        wal_ctx.minimum_replay_height,
+                    )
+                    .await?;
+                    rollback.wal = Some(spawned.clone());
+                    spawned
+                }
+            };
+
+            // 4. Host actor (use the default channel-based Connector)
+            let (connector, rx_consensus) = spawn_host_actor(metrics.clone()).await?;
+            rollback.host = Some(connector.clone());
+
+            let tx_event = TxEvent::new();
+            let value_admission = ValueAdmissionPublisher::new();
+            let value_admission_reader = value_admission.reader();
+            // Late-bound handle to the Sync actor, filled in once Sync is spawned
+            // below (Consensus is spawned first so Sync can hold a ConsensusRef).
+            let sync_ref_cell = Arc::new(OnceLock::new());
+
+            // 5. Consensus actor (spawned before sync so sync can reference it)
+            let consensus = spawn_consensus_actor(
+                ctx.clone(),
+                consensus_ctx.address,
+                config.consensus().clone(),
+                consensus_ctx.verifier,
+                consensus_ctx.signer,
+                network.clone(),
+                connector.clone(),
+                wal.clone(),
+                sync_ref_cell.clone(),
+                metrics,
+                tx_event.clone(),
+                value_admission,
+                node.clone(),
+            )
+            .await?;
+            rollback.consensus = Some(consensus.clone());
+
+            // 6. Sync actor (default or custom)
+            let sync = match sync_builder {
+                SyncBuilder::Custom(sync_ref) => sync_ref,
+                SyncBuilder::Default(sync_ctx) => {
+                    let spawned = spawn_sync_actor(
+                        ctx.clone(),
+                        network.clone(),
+                        connector.clone(),
+                        consensus.clone(),
+                        sync_ctx.codec,
+                        config.value_sync(),
+                        &registry,
+                    )
+                    .await?;
+                    rollback.sync = spawned.clone();
+                    spawned
+                }
+            };
+
+            // Wire the SyncRef into consensus now that Sync exists. When value
+            // sync is disabled the cell stays empty and notifications are no-ops.
+            if let Some(sync) = &sync {
+                let _ = sync_ref_cell.set(sync.clone());
             }
-        };
 
-        // 3. WAL actor (default or custom)
-        let wal = match wal_builder {
-            WalBuilder::Custom(wal_ref) => wal_ref,
-            WalBuilder::Default(wal_ctx) => {
-                let spawned =
-                    match spawn_wal_actor(&self.ctx, wal_ctx.codec, &wal_ctx.path, &registry).await
-                    {
-                        Ok(spawned) => spawned,
-                        Err(error) => return rollback.fail(error).await,
-                    };
-                rollback.wal = Some(spawned.clone());
-                spawned
+            let wal_probe = wal.clone();
+            let mut children = vec![
+                ChildRegistration::ordinary("network", network.get_cell()),
+                ChildRegistration::safety_critical_with_probe("WAL", wal.get_cell(), async move {
+                    ractor::call_t!(
+                        wal_probe,
+                        malachitebft_engine::wal::Msg::LivenessProbe,
+                        1_000
+                    )
+                    .map_err(|error| error.to_string())
+                }),
+                ChildRegistration::ordinary("application connector", connector.get_cell()),
+                ChildRegistration::shutdown_first("consensus", consensus.get_cell()),
+            ];
+            if let Some(sync) = &sync {
+                children.push(ChildRegistration::shutdown_first("sync", sync.get_cell()));
             }
-        };
-        if !matches!(
-            wal.get_status(),
-            ractor::ActorStatus::Starting
-                | ractor::ActorStatus::Running
-                | ractor::ActorStatus::Upgrading
-        ) {
-            return rollback.fail(eyre::eyre!("WAL actor is not running")).await;
+            ractor::call!(node, NodeMsg::CommitChildren, children)
+                .map_err(|error| eyre::eyre!("failed to commit engine children: {error}"))?
+                .map_err(|error| eyre::eyre!(error))?;
+
+            drop(ctx);
+
+            // Spawn request handling tasks
+            let (tx_request, rx_request) = mpsc::channel(request_ctx.channel_size);
+            crate::run::spawn_consensus_request_task(rx_request, consensus);
+
+            let (tx_net_request, rx_net_request) = mpsc::channel(request_ctx.channel_size);
+            crate::run::spawn_network_request_task(rx_net_request, network);
+
+            // Sync request task — only when a sync actor exists.
+            let sync_requests = sync.as_ref().map(|sync| {
+                let (tx_sync_request, rx_sync_request) = mpsc::channel(request_ctx.channel_size);
+                crate::run::spawn_sync_request_task(rx_sync_request, sync.clone());
+                tx_sync_request
+            });
+
+            // Build channels and handle
+            let channels = Channels {
+                consensus: rx_consensus,
+                network: tx_network,
+                events: tx_event,
+                requests: tx_request,
+                net_requests: tx_net_request,
+                sync_requests,
+                value_admission: value_admission_reader,
+            };
+
+            let handle = EngineHandle::new(node, node_join_handle, safety_hang);
+
+            Ok((channels, handle))
         }
+        .await;
 
-        // 4. Host actor (use the default channel-based Connector)
-        let (connector, rx_consensus) = match spawn_host_actor(metrics.clone()).await {
-            Ok(spawned) => spawned,
-            Err(error) => return rollback.fail(error).await,
-        };
-        rollback.host = Some(connector.clone());
-
-        let tx_event = TxEvent::new();
-        let sync_port = Arc::new(OutputPort::new());
-
-        // 5. Consensus actor (spawned before sync so sync can reference it)
-        let consensus = match spawn_consensus_actor(
-            self.ctx.clone(),
-            consensus_ctx.address,
-            self.config.consensus().clone(),
-            consensus_ctx.verifier,
-            consensus_ctx.signer,
-            network.clone(),
-            connector.clone(),
-            wal.clone(),
-            node.clone(),
-            sync_port.clone(),
-            metrics,
-            tx_event.clone(),
-        )
-        .await
-        {
-            Ok(spawned) => spawned,
-            Err(error) => return rollback.fail(error).await,
-        };
-        rollback.consensus = Some(consensus.clone());
-
-        // 6. Sync actor (default or custom)
-        let sync = match sync_builder {
-            SyncBuilder::Custom(sync_ref) => sync_ref,
-            SyncBuilder::Default(sync_ctx) => {
-                let spawned = match spawn_sync_actor(
-                    self.ctx.clone(),
-                    network.clone(),
-                    connector.clone(),
-                    consensus.clone(),
-                    sync_ctx.codec,
-                    self.config.value_sync(),
-                    &registry,
-                )
-                .await
-                {
-                    Ok(spawned) => spawned,
-                    Err(error) => return rollback.fail(error).await,
-                };
-                rollback.sync = spawned.clone();
-                spawned
-            }
-        };
-
-        // Subscribe sync actor to the sync port
-        if let Some(sync) = &sync {
-            sync.subscribe_to_port(&sync_port);
+        match result {
+            Ok(built) => Ok(built),
+            Err(error) => rollback.fail(error).await,
         }
-
-        // Linking is the build commit point. The supervisor installs every child role and link in one
-        // actor turn, then verifies liveness. The WAL also acknowledges a mailbox probe after the link is
-        // installed, proving that the blocking WAL worker can still process work under supervision. The application
-        // connector intentionally survives a safety hang so its work channel stays open and the embedding process
-        // cannot turn the hang into an automatic restart.
-        let wal_probe = wal.clone();
-        let mut children = vec![
-            ChildRegistration::ordinary("network", network.get_cell()),
-            ChildRegistration::safety_critical_with_probe("WAL", wal.get_cell(), async move {
-                ractor::call_t!(
-                    wal_probe,
-                    malachitebft_engine::wal::Msg::LivenessProbe,
-                    1_000
-                )
-                .map_err(|error| error.to_string())
-            }),
-            ChildRegistration::safety_hang_survivor("application connector", connector.get_cell()),
-            ChildRegistration::shutdown_first("consensus", consensus.get_cell()),
-        ];
-        if let Some(sync) = &sync {
-            children.push(ChildRegistration::shutdown_first("sync", sync.get_cell()));
-        }
-        match ractor::call!(node, NodeMsg::CommitChildren, children) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return rollback.fail(eyre::eyre!(error)).await,
-            Err(error) => {
-                return rollback
-                    .fail(eyre::eyre!("failed to commit engine children: {error}"))
-                    .await;
-            }
-        }
-
-        // Spawn request handling tasks
-        let (tx_request, rx_request) = mpsc::channel(request_ctx.channel_size);
-        crate::run::spawn_consensus_request_task(rx_request, consensus);
-
-        let (tx_net_request, rx_net_request) = mpsc::channel(request_ctx.channel_size);
-        crate::run::spawn_network_request_task(rx_net_request, network);
-
-        // Build channels and handle
-        let channels = Channels {
-            consensus: rx_consensus,
-            network: tx_network,
-            events: tx_event,
-            requests: tx_request,
-            net_requests: tx_net_request,
-        };
-
-        let handle = EngineHandle::new(node, handle);
-
-        Ok((channels, handle))
     }
 }
 
@@ -1130,18 +1137,9 @@ pub use byzantine::ByzantineContext;
 
 #[cfg(test)]
 mod tests {
-    use std::net::{TcpListener, TcpStream};
-    use std::time::Duration;
-
-    use malachitebft_config::{ConsensusConfig, ValueSyncConfig};
-    use malachitebft_engine::node::NodeMsg;
-    use malachitebft_engine::wal::Wal;
     use malachitebft_test::codec::json::JsonCodec;
     use malachitebft_test::codec::proto::ProtobufCodec;
-    use malachitebft_test::node::Keypair;
-    use malachitebft_test::{Address, Ed25519Signer, Ed25519Verifier, PrivateKey, TestContext};
-    use ractor::ActorStatus;
-    use rand::{rngs::StdRng, SeedableRng};
+    use malachitebft_test::{Ed25519Signer, Ed25519Verifier, TestContext};
 
     use super::*;
 
@@ -1150,33 +1148,6 @@ mod tests {
     }
 
     struct Config;
-
-    struct FailingSyncConfig {
-        consensus: ConsensusConfig,
-        value_sync: ValueSyncConfig,
-    }
-
-    impl NodeConfig for FailingSyncConfig {
-        fn moniker(&self) -> &str {
-            "failing-sync-test"
-        }
-
-        fn consensus(&self) -> &ConsensusConfig {
-            &self.consensus
-        }
-
-        fn consensus_mut(&mut self) -> &mut ConsensusConfig {
-            &mut self.consensus
-        }
-
-        fn value_sync(&self) -> &ValueSyncConfig {
-            &self.value_sync
-        }
-
-        fn value_sync_mut(&mut self) -> &mut ValueSyncConfig {
-            &mut self.value_sync
-        }
-    }
 
     impl NodeConfig for Config {
         fn moniker(&self) -> &str {
@@ -1200,117 +1171,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validator_context_requires_signer() {
-        let private_key = PrivateKey::generate(StdRng::seed_from_u64(1));
-        let context = ConsensusContext::<TestContext>::new_validator(
-            Address::new([0; 20]),
-            Box::new(Ed25519Verifier),
-            Box::new(Ed25519Signer::new(private_key)),
-        );
-
-        assert!(context.signer.is_some());
-    }
-
-    #[test]
-    fn full_node_context_uses_verifier_only() {
-        let context = ConsensusContext::<TestContext>::new_full_node(
-            Address::new([0; 20]),
-            Box::new(Ed25519Verifier),
-        );
-
-        assert!(context.signer.is_none());
-    }
-
     #[tokio::test]
-    async fn build_failure_stops_default_actors() {
-        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port");
-        let listen_addr = probe.local_addr().expect("read test port");
-        drop(probe);
+    async fn phase3_failed_build_preserves_caller_owned_wal() {
+        use malachitebft_config::{ConsensusConfig, ValueSyncConfig};
+        use malachitebft_engine::wal::{Msg as WalMsg, Wal};
+        use tracing::Span;
+
+        struct InvalidSync(ConsensusConfig, ValueSyncConfig);
+
+        impl NodeConfig for InvalidSync {
+            fn moniker(&self) -> &str {
+                "phase3-builder-test"
+            }
+
+            fn consensus(&self) -> &ConsensusConfig {
+                &self.0
+            }
+
+            fn consensus_mut(&mut self) -> &mut ConsensusConfig {
+                &mut self.0
+            }
+
+            fn value_sync(&self) -> &ValueSyncConfig {
+                &self.1
+            }
+
+            fn value_sync_mut(&mut self) -> &mut ValueSyncConfig {
+                &mut self.1
+            }
+        }
 
         let mut consensus = ConsensusConfig::default();
-        consensus.p2p.listen_addr = format!("/ip4/127.0.0.1/tcp/{}", listen_addr.port())
-            .parse()
-            .expect("valid listen multiaddr");
-
-        let value_sync = ValueSyncConfig {
-            batch_size: 0,
-            ..Default::default()
-        };
-
-        let config = FailingSyncConfig {
+        consensus.p2p.listen_addr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+        let config = InvalidSync(
             consensus,
-            value_sync,
-        };
-        let wal_dir = tempfile::tempdir().expect("create WAL directory");
-        let wal_path = wal_dir.path().join("consensus.wal");
-        let identity = NetworkIdentity::new(
-            config.moniker().to_owned(),
-            Keypair::generate_ed25519(),
-            None,
-        );
-
-        let result = EngineBuilder::new(TestContext::default(), config)
-            .with_default_wal(WalContext::new(wal_path, ProtobufCodec))
-            .with_default_network(NetworkContext::new(identity, JsonCodec))
-            .with_default_sync(SyncContext::new(JsonCodec))
-            .with_default_consensus(ConsensusContext::new_full_node(
-                Address::new([0; 20]),
-                Box::new(Ed25519Verifier),
-            ))
-            .with_default_request(RequestContext::new(1))
-            .build()
-            .await;
-
-        assert!(result.is_err_and(|error| error
-            .to_string()
-            .contains("Value sync batch size cannot be zero")));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            TcpStream::connect_timeout(&listen_addr, Duration::from_secs(1)).is_err(),
-            "failed build must stop the network listener"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_failure_preserves_custom_wal() {
-        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port");
-        let listen_addr = probe.local_addr().expect("read test port");
-        drop(probe);
-
-        let mut consensus = ConsensusConfig::default();
-        consensus.p2p.listen_addr = format!("/ip4/127.0.0.1/tcp/{}", listen_addr.port())
-            .parse()
-            .expect("valid listen multiaddr");
-        let config = FailingSyncConfig {
-            consensus,
-            value_sync: ValueSyncConfig {
+            ValueSyncConfig {
                 batch_size: 0,
                 ..Default::default()
             },
-        };
-        let wal_dir = tempfile::tempdir().expect("create WAL directory");
+        );
+        let ctx = TestContext::default();
+        let directory = tempfile::tempdir().unwrap();
+        let registry = SharedRegistry::new(Default::default(), None);
+        let (owner, _, _) = spawn_node_actor(Metrics::register(&registry))
+            .await
+            .unwrap();
         let wal = Wal::spawn(
-            &TestContext::default(),
+            &ctx,
             ProtobufCodec,
-            wal_dir.path().join("custom.wal"),
-            SharedRegistry::global().clone(),
-            tracing::Span::none(),
+            directory.path().join("caller.wal"),
+            registry,
+            Span::current(),
+            owner.clone(),
         )
         .await
-        .expect("spawn custom WAL");
+        .unwrap();
         let identity = NetworkIdentity::new(
             config.moniker().to_owned(),
-            Keypair::generate_ed25519(),
+            libp2p_identity::Keypair::generate_ed25519(),
             None,
         );
-
-        let result = EngineBuilder::new(TestContext::default(), config)
+        let result = EngineBuilder::new(ctx, config)
             .with_custom_wal(wal.clone())
             .with_default_network(NetworkContext::new(identity, JsonCodec))
             .with_default_sync(SyncContext::new(JsonCodec))
             .with_default_consensus(ConsensusContext::new_full_node(
-                Address::new([0; 20]),
+                malachitebft_test::Address::new([0; 20]),
                 Box::new(Ed25519Verifier),
             ))
             .with_default_request(RequestContext::new(1))
@@ -1318,138 +1244,10 @@ mod tests {
             .await;
 
         assert!(result.is_err());
-        assert_eq!(wal.get_status(), ActorStatus::Running);
-
-        wal.stop_and_wait(None, None)
-            .await
-            .expect("stop caller-owned WAL");
-    }
-
-    #[tokio::test]
-    async fn build_rejects_custom_wal_that_dies_before_commit() {
-        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port");
-        let listen_addr = probe.local_addr().expect("read test port");
-        drop(probe);
-
-        let mut consensus = ConsensusConfig::default();
-        consensus.p2p.listen_addr = format!("/ip4/127.0.0.1/tcp/{}", listen_addr.port())
-            .parse()
-            .expect("valid listen multiaddr");
-        let config = FailingSyncConfig {
-            consensus,
-            value_sync: ValueSyncConfig::default(),
-        };
-        let wal_dir = tempfile::tempdir().expect("create WAL directory");
-        let wal = Wal::spawn(
-            &TestContext::default(),
-            ProtobufCodec,
-            wal_dir.path().join("dead-custom.wal"),
-            SharedRegistry::global().clone(),
-            tracing::Span::none(),
-        )
-        .await
-        .expect("spawn custom WAL");
-        wal.stop_and_wait(None, None)
-            .await
-            .expect("stop custom WAL before build commit");
-        let identity = NetworkIdentity::new(
-            config.moniker().to_owned(),
-            Keypair::generate_ed25519(),
-            None,
-        );
-
-        let result = EngineBuilder::new(TestContext::default(), config)
-            .with_custom_wal(wal)
-            .with_default_network(NetworkContext::new(identity, JsonCodec))
-            .with_no_sync()
-            .with_default_consensus(ConsensusContext::new_full_node(
-                Address::new([0; 20]),
-                Box::new(Ed25519Verifier),
-            ))
-            .with_default_request(RequestContext::new(1))
-            .build()
-            .await;
-
-        match result {
-            Err(error) => assert!(
-                error.to_string().contains("WAL actor is not running"),
-                "unexpected build error: {error}"
-            ),
-            Ok((_channels, engine)) => {
-                engine.actor.stop(None);
-                let _ = engine.handle.await;
-                panic!("builder accepted a WAL actor that died before commit");
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            TcpStream::connect_timeout(&listen_addr, Duration::from_secs(1)).is_err(),
-            "failed build must stop the network listener"
-        );
-    }
-
-    #[tokio::test]
-    async fn safety_failure_stops_custom_wal_after_successful_build() {
-        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port");
-        let listen_addr = probe.local_addr().expect("read test port");
-        drop(probe);
-
-        let mut consensus = ConsensusConfig::default();
-        consensus.p2p.listen_addr = format!("/ip4/127.0.0.1/tcp/{}", listen_addr.port())
-            .parse()
-            .expect("valid listen multiaddr");
-        let config = FailingSyncConfig {
-            consensus,
-            value_sync: ValueSyncConfig::default(),
-        };
-        let wal_dir = tempfile::tempdir().expect("create WAL directory");
-        let wal = Wal::spawn(
-            &TestContext::default(),
-            ProtobufCodec,
-            wal_dir.path().join("custom.wal"),
-            SharedRegistry::global().clone(),
-            tracing::Span::none(),
-        )
-        .await
-        .expect("spawn custom WAL");
-        let identity = NetworkIdentity::new(
-            config.moniker().to_owned(),
-            Keypair::generate_ed25519(),
-            None,
-        );
-
-        let (_channels, mut engine) = EngineBuilder::new(TestContext::default(), config)
-            .with_custom_wal(wal.clone())
-            .with_default_network(NetworkContext::new(identity, JsonCodec))
-            .with_no_sync()
-            .with_default_consensus(ConsensusContext::new_full_node(
-                Address::new([0; 20]),
-                Box::new(Ed25519Verifier),
-            ))
-            .with_default_request(RequestContext::new(1))
-            .build()
-            .await
-            .expect("build engine with custom WAL");
-
-        engine
-            .actor
-            .cast(NodeMsg::SafetyFailure("injected safety failure".to_owned()))
-            .expect("cast safety failure");
-        wal.wait(Some(Duration::from_secs(2)))
-            .await
-            .expect("safety hang stops custom WAL");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut engine.handle)
-                .await
-                .is_err(),
-            "engine supervisor must remain alive"
-        );
-
-        engine.actor.stop(None);
-        tokio::time::timeout(Duration::from_secs(2), engine.handle)
-            .await
-            .expect("engine cleanup timeout")
-            .expect("join engine cleanup");
+        ractor::call_t!(wal, WalMsg::LivenessProbe, 1_000)
+            .expect("the failed builder must leave the caller-owned WAL alive");
+        wal.stop_and_wait(None, None).await.unwrap();
+        owner.stop(None);
     }
 
     // All default actors

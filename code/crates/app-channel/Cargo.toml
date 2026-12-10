@@ -37,8 +37,8 @@ malachitebft-signing.workspace = true
 workspace = true
 
 [dev-dependencies]
-malachitebft-sync.workspace = true
-malachitebft-test.workspace = true
-rand.workspace = true
+libp2p-identity.workspace = true
+malachitebft-network.workspace = true
 tempfile.workspace = true
-tracing-subscriber.workspace = true
+malachitebft-test = { package = "arc-malachitebft-test", path = "../test" }
+rand.workspace = true

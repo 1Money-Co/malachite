@@ -4,7 +4,7 @@ These fixtures were generated from the production Malachite source at
 `bcac2b2dbd369a6c29b9151fcd0889b133d7221a`, not from the current branch. They pin the raw key and signature
 encodings plus the serde JSON representation for k256, p256, and p384.
 
-The generator was copied into a detached worktree at that commit and run from `code/` with:
+The generator from the v0.7 fork was copied into a detached worktree at that commit and run from `code/` with:
 
 ```console
 cargo run -p informalsystems-malachitebft-signing-ecdsa \

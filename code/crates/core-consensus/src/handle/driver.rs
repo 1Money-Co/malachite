@@ -4,8 +4,9 @@ use malachitebft_core_types::{NilOrVal, VoteType};
 
 use crate::handle::decide::decide;
 use crate::handle::on_proposal;
-use crate::handle::signature::sign_proposal;
-use crate::handle::signature::sign_vote;
+use crate::handle::signature::{
+    checked_recorded_vote, sign_or_replay_proposal, sign_or_replay_vote, sign_vote,
+};
 use crate::handle::vote::on_vote;
 use crate::params::HIDDEN_LOCK_ROUND;
 use crate::prelude::*;
@@ -39,12 +40,12 @@ where
             // it guarantees that after GST, all correct replicas will receive
             // the round certificate and enter the same round within bounded time.
             if round > &Round::new(0) && state.is_active_validator() {
-                if let Some(cert) = state.driver.round_certificate() {
-                    if cert.enter_round == *round {
+                match state.driver.round_certificate() {
+                    Some(cert) if cert.enter_round == *round => {
                         info!(
-                            %cert.certificate.height,
-                            %cert.enter_round,
-                            number_of_votes = cert.certificate.round_signatures.len(),
+                            certificate_height = %cert.certificate.height,
+                            certificate_enter_round = %cert.enter_round,
+                            certificate_number_of_votes = cert.certificate.round_signatures.len(),
                             "Sending round certificate"
                         );
                         perform!(
@@ -55,6 +56,17 @@ where
                             )
                         );
                     }
+                    // Entering round > 0 without a fresh round certificate
+                    // means the new round was not justified by a 2f+1 quorum
+                    // we can broadcast.
+                    // FIXME: we probably should not allow entering a round
+                    // without the associated certificate to broadcast.
+                    Some(cert) => warn!(
+                        %round,
+                        certificate_enter_round = %cert.enter_round,
+                        "Stale RoundCertificate; not broadcasting"
+                    ),
+                    None => warn!(%round, "Missing RoundCertificate; not broadcasting"),
                 }
             }
 
@@ -70,11 +82,19 @@ where
 
             state.last_signed_prevote = None;
             state.last_signed_precommit = None;
+            state.pending_vote = None;
 
             perform!(co, Effect::CancelAllTimeouts(Default::default()));
             perform!(
                 co,
-                Effect::StartRound(*height, *round, proposer.clone(), role, Default::default())
+                Effect::StartRound(
+                    *height,
+                    *round,
+                    proposer.clone(),
+                    role,
+                    state.value_admission(),
+                    Default::default()
+                )
             );
 
             // Schedule rebroadcast timer
@@ -254,9 +274,58 @@ where
 
             // Only sign and publish if we're an active validator
             if state.is_active_validator() {
-                let signed_proposal = sign_proposal(co, proposal.clone()).await?;
+                let (height, round) = (proposal.height(), proposal.round());
 
+                // A refusal is an answer from a healthy signer, not a failure, so it must not
+                // reach the error path.
+                // This also skips polka certificate, restreaming, and the `MissingPolkaCertificate`
+                // check.
+                let Some(signed_proposal) =
+                    sign_or_replay_proposal(co, state, proposal.clone()).await?
+                else {
+                    warn!(%height, %round, "Abstaining from our proposal at this round");
+
+                    // A re-proposal carries no propose timeout: the proposer expects to leave
+                    // `Step::Propose` when its own proposal is fed back, which we just skipped.
+                    // Nothing else arms it — a first proposal takes the other path, which
+                    // schedules its own.
+                    if proposal.pol_round().is_defined() {
+                        perform!(
+                            co,
+                            Effect::ScheduleTimeout(Timeout::propose(round), Default::default())
+                        );
+                    }
+
+                    return Ok(());
+                };
+
+                // When the proposed value is a re-proposal (i.e., it has a pol_round),
+                // publishing the polka certificate of the re-proposed value
+                // ensures all validators receive it, which is necessary for
+                // them to accept the re-proposed value. It goes out ahead of the value so that
+                // a peer which has not assembled the polka from prevotes holds the certificate
+                // by the time the value reaches it.
                 if signed_proposal.pol_round().is_defined() {
+                    let polka_certificate = state
+                        .polka_certificate(proposal.pol_round(), &proposal.value().id())
+                        .ok_or_else(|| {
+                            Error::MissingPolkaCertificate(
+                                state.driver.height(),
+                                proposal.pol_round(),
+                                proposal.value().id().clone(),
+                                "reproposal",
+                            )
+                        })?
+                        .clone();
+
+                    perform!(
+                        co,
+                        Effect::PublishLivenessMsg(
+                            LivenessMsg::PolkaCertificate(polka_certificate),
+                            Default::default()
+                        )
+                    );
+
                     perform!(
                         co,
                         Effect::RestreamProposal(
@@ -272,49 +341,25 @@ where
 
                 on_proposal(co, state, metrics, signed_proposal.clone()).await?;
 
-                // Proposal messages should not be broadcasted if they are implicit,
-                // instead they should be inferred from the block parts.
-                if state.params.value_payload.include_proposal() {
-                    perform!(
-                        co,
-                        Effect::PublishConsensusMsg(
-                            SignedConsensusMsg::Proposal(signed_proposal),
-                            Default::default()
-                        )
-                    );
-                };
-
-                // When the proposed value is a re-proposal (i.e., it has a pol_round),
-                // publishing the polka certificate of the re-proposed value
-                // ensures all validators receive it, which is necessary for
-                // them to accept the re-proposed value.
-                if proposal.pol_round().is_defined() {
-                    let polka_certificate = state
-                        .polka_certificate(proposal.pol_round(), &proposal.value().id())
-                        .ok_or_else(|| {
-                            Error::MissingPolkaCertificate(
-                                state.driver.height(),
-                                proposal.pol_round(),
-                                proposal.value().id().clone(),
-                                "reproposal",
-                            )
-                        })?;
-
-                    // Publish the polka certificate at pol_round for the re-proposed value
-                    perform!(
-                        co,
-                        Effect::PublishLivenessMsg(
-                            LivenessMsg::PolkaCertificate(polka_certificate.clone()),
-                            Default::default()
-                        )
-                    );
-                }
+                perform!(
+                    co,
+                    Effect::PublishConsensusMsg(
+                        SignedConsensusMsg::Proposal(signed_proposal),
+                        Default::default()
+                    )
+                );
             }
 
             Ok(())
         }
 
         DriverOutput::Vote(vote) => {
+            let recorded = if state.is_active_validator() {
+                checked_recorded_vote(state, &vote)?.cloned()
+            } else {
+                None
+            };
+
             // Upon locking, in addition to publishing a Precommit message,
             // a validator must request the application to restream the proposal,
             // publish the proposal message, and publish the polka certificate.
@@ -331,14 +376,34 @@ where
             // backup to guarantee liveness.
             if let (VoteType::Precommit, NilOrVal::Val(value_id)) = (vote.vote_type(), vote.value())
             {
-                // Prune all votes and certificates for the previous rounds as we know we are not going to use them anymore.
-                state.driver.prune_votes_and_certificates(vote.round());
-
                 if state.driver.round() >= HIDDEN_LOCK_ROUND && state.is_active_validator() {
                     if let Some((signed_proposal, Validity::Valid)) = state
                         .driver
                         .proposal_and_validity_for_round_and_value(vote.round(), value_id.clone())
                     {
+                        // The certificate goes out ahead of the value so that a peer which has
+                        // not assembled the polka from prevotes holds it by the time the value
+                        // reaches it.
+                        let polka_certificate = state
+                            .polka_certificate(vote.round(), value_id)
+                            .ok_or_else(|| {
+                                Error::MissingPolkaCertificate(
+                                    state.driver.height(),
+                                    vote.round(),
+                                    value_id.clone(),
+                                    "precommit",
+                                )
+                            })?
+                            .clone();
+
+                        perform!(
+                            co,
+                            Effect::PublishLivenessMsg(
+                                LivenessMsg::PolkaCertificate(polka_certificate),
+                                Default::default()
+                            )
+                        );
+
                         perform!(
                             co,
                             Effect::RestreamProposal(
@@ -351,31 +416,10 @@ where
                             )
                         );
 
-                        if state.params.value_payload.include_proposal() {
-                            perform!(
-                                co,
-                                Effect::PublishConsensusMsg(
-                                    SignedConsensusMsg::Proposal(signed_proposal.clone()),
-                                    Default::default()
-                                )
-                            );
-                        }
-
-                        let polka_certificate = state
-                            .polka_certificate(vote.round(), value_id)
-                            .ok_or_else(|| {
-                                Error::MissingPolkaCertificate(
-                                    state.driver.height(),
-                                    vote.round(),
-                                    value_id.clone(),
-                                    "precommit",
-                                )
-                            })?;
-
                         perform!(
                             co,
-                            Effect::PublishLivenessMsg(
-                                LivenessMsg::PolkaCertificate(polka_certificate.clone()),
+                            Effect::PublishConsensusMsg(
+                                SignedConsensusMsg::Proposal(signed_proposal.clone()),
                                 Default::default()
                             )
                         );
@@ -391,8 +435,28 @@ where
                     "Voting",
                 );
 
-                let extended_vote = extend_vote(co, vote).await?;
-                let signed_vote = sign_vote(co, extended_vote).await?;
+                let signed_vote = if let Some(recorded) = recorded {
+                    recorded
+                } else {
+                    let extended_vote = extend_vote(co, state, vote).await?;
+                    let Some(signed_vote) =
+                        sign_or_replay_vote(co, state, extended_vote.clone()).await?
+                    else {
+                        warn!(
+                            vote_type = ?extended_vote.vote_type(),
+                            height = %extended_vote.height(),
+                            round = %extended_vote.round(),
+                            "Abstaining from our vote at this round",
+                        );
+                        // When more than a third of the voting power abstains, the round cannot
+                        // end without our vote, so the rebroadcast timeout asks the signer again.
+                        state.pending_vote = Some(extended_vote);
+                        return Ok(());
+                    };
+                    signed_vote
+                };
+
+                state.pending_vote = None;
 
                 on_vote(co, state, metrics, signed_vote.clone()).await?;
 
@@ -465,7 +529,57 @@ where
     }
 }
 
-async fn extend_vote<Ctx: Context>(co: &Co<Ctx>, vote: Ctx::Vote) -> Result<Ctx::Vote, Error<Ctx>> {
+/// Ask the signer again for the vote of this round that we abstained from.
+///
+/// This is the same vote, not a re-derived one: if the signer signed it before but its answer was
+/// lost, the signer produces the same message again, which is not an equivocation. The
+/// abstention stays in the write-ahead log, so a replay does not sign this vote again but
+/// rebroadcasts it.
+pub async fn retry_pending_vote<Ctx>(
+    co: &Co<Ctx>,
+    state: &mut State<Ctx>,
+    metrics: &Metrics,
+) -> Result<(), Error<Ctx>>
+where
+    Ctx: Context,
+{
+    let Some(vote) = state.pending_vote.take() else {
+        return Ok(());
+    };
+
+    info!(
+        vote_type = ?vote.vote_type(),
+        height = %vote.height(),
+        round = %vote.round(),
+        "Asking the signer again for the vote we abstained from",
+    );
+
+    let Some(signed_vote) = sign_vote(co, state, vote.clone()).await? else {
+        state.pending_vote = Some(vote);
+        return Ok(());
+    };
+
+    // As for a vote signed at the first attempt, in `process_driver_output`.
+    on_vote(co, state, metrics, signed_vote.clone()).await?;
+
+    perform!(
+        co,
+        Effect::PublishConsensusMsg(
+            SignedConsensusMsg::Vote(signed_vote.clone()),
+            Default::default()
+        )
+    );
+
+    state.set_last_vote(signed_vote);
+
+    Ok(())
+}
+
+async fn extend_vote<Ctx: Context>(
+    co: &Co<Ctx>,
+    state: &State<Ctx>,
+    vote: Ctx::Vote,
+) -> Result<Ctx::Vote, Error<Ctx>> {
     let VoteType::Precommit = vote.vote_type() else {
         return Ok(vote);
     };
@@ -474,16 +588,38 @@ async fn extend_vote<Ctx: Context>(co: &Co<Ctx>, vote: Ctx::Vote) -> Result<Ctx:
         return Ok(vote);
     };
 
+    if state.vote_extension_policy.is_disabled() {
+        return Ok(vote);
+    }
+
+    if let Some(extension) = state.recovered_vote_extension(vote.round(), &value_id) {
+        debug!(
+            height = %vote.height(),
+            round = %vote.round(),
+            value = %value_id,
+            "Reusing vote extension recovered from the WAL"
+        );
+        return Ok(vote.extend(extension.clone()));
+    }
+
     let extension = perform!(
         co,
-
-
-        Effect::ExtendVote(vote.height(), vote.round(), value_id, Default::default()),
+        Effect::ExtendVote(
+            vote.height(),
+            vote.round(),
+            value_id.clone(),
+            state.vote_extension_policy,
+            Default::default(),
+        ),
         Resume::VoteExtension(extension) => extension);
 
-    if let Some(extension) = extension {
-        Ok(vote.extend(extension))
-    } else {
-        Ok(vote)
-    }
+    let Some(extension) = extension else {
+        return Err(Error::VoteExtensionRequired(
+            vote.height(),
+            vote.round(),
+            value_id,
+        ));
+    };
+
+    Ok(vote.extend(extension))
 }

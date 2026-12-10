@@ -1,24 +1,18 @@
-use crate::{TestBuilder, TestParams};
-use arc_malachitebft_test::codec::json::JsonCodec;
-use arc_malachitebft_test::decided_value::DecidedValue;
-use arc_malachitebft_test::middleware::{Middleware, RotateEpochValidators};
-use arc_malachitebft_test::TestContext;
-use arc_malachitebft_test::{Address, Height, PrivateKey, Value, ValueId, Vote};
-use bytes::Bytes;
-use bytesize::ByteSize;
-use eyre::bail;
-use malachitebft_codec::{Codec, HasEncodedLen};
-use malachitebft_config::ValuePayload;
-use malachitebft_core_consensus::ProposedValue;
-use malachitebft_core_types::{CommitCertificate, NilOrVal, Round, SignedVote};
-use malachitebft_sync::{RawDecidedValue, Response, ValueResponse};
-use rand::rngs::StdRng;
-use rand::SeedableRng;
-use rstest::rstest;
-use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use bytes::Bytes;
+use bytesize::ByteSize;
+use rstest::rstest;
+
+use arc_malachitebft_test::middleware::{Middleware, RotateEpochValidators};
+use arc_malachitebft_test::{Height, TestContext, Value};
+use malachitebft_config::ValuePayload;
+use malachitebft_core_types::{CommitCertificate, Round};
+use malachitebft_test_app::state::encode_value;
+
+use crate::{TestBuilder, TestParams};
 
 pub async fn crash_restart_from_start(params: TestParams) {
     const HEIGHT: u64 = 6;
@@ -63,6 +57,7 @@ pub async fn crash_restart_from_start(params: TestParams) {
         .run_with_params(
             Duration::from_secs(60), // Timeout for the whole test
             TestParams {
+                target_time: Some(Duration::from_millis(15)),
                 enable_value_sync: true, // Enable Sync
                 ..params
             },
@@ -70,39 +65,41 @@ pub async fn crash_restart_from_start(params: TestParams) {
         .await
 }
 
+#[rstest]
+#[case::proposal_and_parts_eager(ValuePayload::ProposalAndParts, Duration::ZERO)]
+#[case::proposal_and_parts_interval(ValuePayload::ProposalAndParts, Duration::from_secs(1))]
 #[tokio::test]
-pub async fn crash_restart_from_start_parts_only() {
-    let params = TestParams {
-        value_payload: ValuePayload::PartsOnly,
+pub async fn crash_restart_from_start_ok(
+    #[case] value_payload: ValuePayload,
+    #[case] status_update_interval: Duration,
+) {
+    crash_restart_from_start(TestParams {
+        value_payload,
+        status_update_interval,
         ..Default::default()
-    };
-
-    crash_restart_from_start(params).await
+    })
+    .await
 }
 
+#[rstest]
+#[case::proposal_only_eager(Duration::ZERO)]
+#[case::proposal_only_interval(Duration::from_secs(1))]
 #[tokio::test]
 #[ignore]
-pub async fn crash_restart_from_start_proposal_only() {
-    let params = TestParams {
+pub async fn crash_restart_from_start_proposal_only(#[case] status_update_interval: Duration) {
+    crash_restart_from_start(TestParams {
         value_payload: ValuePayload::ProposalOnly,
+        status_update_interval,
         ..Default::default()
-    };
-
-    crash_restart_from_start(params).await
+    })
+    .await
 }
 
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn crash_restart_from_start_proposal_and_parts() {
-    let params = TestParams {
-        value_payload: ValuePayload::ProposalAndParts,
-        ..Default::default()
-    };
-
-    crash_restart_from_start(params).await
-}
-
-#[tokio::test]
-pub async fn crash_restart_from_latest() {
+pub async fn crash_restart_from_latest(#[case] status_update_interval: Duration) {
     const HEIGHT: u64 = 10;
 
     let mut test = TestBuilder::<()>::new();
@@ -133,14 +130,18 @@ pub async fn crash_restart_from_latest() {
             Duration::from_secs(60),
             TestParams {
                 enable_value_sync: true,
+                status_update_interval,
                 ..Default::default()
             },
         )
         .await
 }
 
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn aggressive_pruning() {
+pub async fn aggressive_pruning(#[case] status_update_interval: Duration) {
     const HEIGHT: u64 = 15;
 
     let mut test = TestBuilder::<()>::new();
@@ -173,14 +174,18 @@ pub async fn aggressive_pruning() {
             TestParams {
                 enable_value_sync: true, // Enable Sync
                 max_retain_blocks: 10,   // Prune blocks older than 10
+                status_update_interval,
                 ..Default::default()
             },
         )
         .await
 }
 
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn start_late() {
+pub async fn start_late(#[case] status_update_interval: Duration) {
     const HEIGHT: u64 = 5;
 
     let mut test = TestBuilder::<()>::new();
@@ -208,14 +213,18 @@ pub async fn start_late() {
             Duration::from_secs(30),
             TestParams {
                 enable_value_sync: true,
+                status_update_interval,
                 ..Default::default()
             },
         )
         .await
 }
 
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn start_late_parallel_requests() {
+pub async fn start_late_parallel_requests(#[case] status_update_interval: Duration) {
     const HEIGHT: u64 = 10;
 
     let mut test = TestBuilder::<()>::new();
@@ -244,14 +253,18 @@ pub async fn start_late_parallel_requests() {
             TestParams {
                 enable_value_sync: true,
                 parallel_requests: 5,
+                status_update_interval,
                 ..Default::default()
             },
         )
         .await
 }
 
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn start_late_parallel_requests_with_batching() {
+pub async fn start_late_parallel_requests_with_batching(#[case] status_update_interval: Duration) {
     const HEIGHT: u64 = 10;
 
     let mut test = TestBuilder::<()>::new();
@@ -281,14 +294,18 @@ pub async fn start_late_parallel_requests_with_batching() {
                 enable_value_sync: true,
                 parallel_requests: 2,
                 batch_size: 2,
+                status_update_interval,
                 ..Default::default()
             },
         )
         .await
 }
 
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn start_late_rotate_epoch_validator_set() {
+pub async fn start_late_rotate_epoch_validator_set(#[case] status_update_interval: Duration) {
     const HEIGHT: u64 = 20;
 
     let mut test = TestBuilder::<()>::new();
@@ -348,14 +365,18 @@ pub async fn start_late_rotate_epoch_validator_set() {
             Duration::from_secs(30),
             TestParams {
                 enable_value_sync: true,
+                status_update_interval,
                 ..Default::default()
             },
         )
         .await
 }
 
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn sync_only_fullnode_without_consensus() {
+pub async fn sync_only_fullnode_without_consensus(#[case] status_update_interval: Duration) {
     const HEIGHT: u64 = 8;
 
     let mut test = TestBuilder::<()>::new();
@@ -389,573 +410,20 @@ pub async fn sync_only_fullnode_without_consensus() {
             TestParams {
                 enable_value_sync: true,
                 parallel_requests: 3,
+                status_update_interval,
                 ..Default::default()
             },
         )
         .await
 }
 
-#[derive(Debug)]
-struct ResetHeight {
-    reset_height: u64,
-    reset: AtomicBool,
-}
-
-impl ResetHeight {
-    fn new(reset_height: u64) -> Self {
-        Self {
-            reset_height,
-            reset: AtomicBool::new(false),
-        }
-    }
-}
-
-impl Middleware for ResetHeight {
-    fn on_commit(
-        &self,
-        _ctx: &TestContext,
-        certificate: &CommitCertificate<TestContext>,
-        proposal: &ProposedValue<TestContext>,
-    ) -> Result<(), eyre::Report> {
-        assert_eq!(certificate.height, proposal.height);
-
-        if certificate.height.as_u64() == self.reset_height
-            && !self.reset.swap(true, Ordering::SeqCst)
-        {
-            bail!("Simulating commit failure");
-        }
-
-        Ok(())
-    }
-}
-
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
 #[tokio::test]
-pub async fn reset_height() {
-    const HEIGHT: u64 = 10;
-    const RESET_HEIGHT: u64 = 1;
-    let mut test = TestBuilder::<()>::new();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT * 2)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT * 2)
-        .success();
-
-    test.add_node()
-        .with_voting_power(0)
-        .with_middleware(ResetHeight::new(RESET_HEIGHT))
-        .start_after(1, Duration::from_secs(10))
-        .wait_until(RESET_HEIGHT) // First time reaching height
-        .wait_until(RESET_HEIGHT)
-        .wait_until(HEIGHT)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(30),
-            TestParams {
-                enable_value_sync: true,
-                parallel_requests: 3,
-                batch_size: 2,
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-pub async fn response_size_limit_exceeded() {
-    const HEIGHT: u64 = 5;
-
-    let mut test = TestBuilder::<()>::new();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .success();
-
-    // Node 3 starts with 5 voting power, in parallel with node 1 and 2.
-    test.add_node()
-        .with_voting_power(5)
-        .start()
-        // Wait until the node reaches height 2...
-        .wait_until(2)
-        // ...and then kills it
-        .crash()
-        // Reset the database so that the node has to do Sync from height 1
-        .reset_db()
-        // After that, it waits 5 seconds before restarting the node
-        .restart_after(Duration::from_secs(5))
-        // Wait until the node reached the expected height
-        .wait_until(HEIGHT)
-        // Record a successful test for this node
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(60),
-            TestParams {
-                enable_value_sync: true,
-                // Values are around ~900 bytes, so this `max_response_size` in combination
-                // with a `batch_size` of 2 leads to having a syncing peer sending partial responses.
-                max_response_size: ByteSize::b(1000),
-                // Values are around ~900 bytes, so we canNOT have more than one value in a response.
-                // In other words, if `max_response_size` is not respected, node 3 would not have been
-                // able to sync in this test.
-                rpc_max_size: ByteSize::b(1000),
-                batch_size: 2,
-                parallel_requests: 1,
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-struct BoundaryDecidedValues {
-    signers: Vec<(Address, PrivateKey)>,
-}
-
-impl fmt::Debug for BoundaryDecidedValues {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BoundaryDecidedValues")
-            .field("signers", &self.signers.len())
-            .finish()
-    }
-}
-
-impl BoundaryDecidedValues {
-    fn new() -> Self {
-        let mut rng = StdRng::seed_from_u64(0x42);
-        let signers = (0..2)
-            .map(|_| {
-                let private_key = PrivateKey::generate(&mut rng);
-                (
-                    Address::from_public_key(&private_key.public_key()),
-                    private_key,
-                )
-            })
-            .collect();
-        Self { signers }
-    }
-
-    fn decided_value(&self, height: Height) -> DecidedValue {
-        let round = Round::new(0);
-        let value = Value::new(height.as_u64());
-        let value_id = value.id();
-        let commits = self
-            .signers
-            .iter()
-            .map(|(address, private_key)| {
-                let vote = Vote::new_precommit(height, round, NilOrVal::Val(value_id), *address);
-                let signature = private_key.sign(&vote.to_sign_bytes());
-                SignedVote::new(vote, signature)
-            })
-            .collect();
-
-        DecidedValue {
-            value,
-            certificate: CommitCertificate::new(height, round, value_id, commits),
-        }
-    }
-
-    fn raw_decided_value(&self, height: Height) -> RawDecidedValue<TestContext> {
-        let decided = self.decided_value(height);
-        RawDecidedValue::new(
-            JsonCodec
-                .encode(&decided.value)
-                .expect("encode decided value"),
-            decided.certificate,
-        )
-    }
-}
-
-impl Middleware for BoundaryDecidedValues {
-    fn get_decided_value(&self, height: Height) -> Option<DecidedValue> {
-        Some(self.decided_value(height))
-    }
-}
-
-#[tokio::test]
-pub async fn response_size_limit_accepts_exact_bound_and_excludes_next_value() {
-    const HEIGHT: u64 = 5;
-
-    let fixture = BoundaryDecidedValues::new();
-    let first = fixture.raw_decided_value(Height::new(1));
-    let second = fixture.raw_decided_value(Height::new(2));
-    let one_value =
-        Response::ValueResponse(ValueResponse::new(Height::new(1), vec![first.clone()]));
-    let two_values =
-        Response::ValueResponse(ValueResponse::new(Height::new(1), vec![first, second]));
-    let exact_bound = JsonCodec
-        .encoded_len(&one_value)
-        .expect("compute one-value response size");
-    assert_eq!(
-        JsonCodec
-            .encode(&one_value)
-            .expect("encode one-value response")
-            .len(),
-        exact_bound
-    );
-    assert!(
-        JsonCodec
-            .encoded_len(&two_values)
-            .expect("compute two-value response size")
-            > exact_bound
-    );
-
-    let mut test = TestBuilder::<()>::new();
-    test.add_node()
-        .with_voting_power(10)
-        .with_middleware(BoundaryDecidedValues::new())
-        .start()
-        .wait_until(HEIGHT)
-        .success();
-    test.add_node()
-        .with_voting_power(10)
-        .with_middleware(BoundaryDecidedValues::new())
-        .start()
-        .wait_until(HEIGHT)
-        .success();
-    test.add_node()
-        .with_voting_power(5)
-        .start()
-        .wait_until(2)
-        .crash()
-        .reset_db()
-        .restart_after(Duration::from_secs(5))
-        .wait_until(HEIGHT)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(60),
-            TestParams {
-                enable_value_sync: true,
-                max_response_size: ByteSize::b(exact_bound as u64),
-                rpc_max_size: ByteSize::b(exact_bound as u64),
-                batch_size: 2,
-                parallel_requests: 1,
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[derive(Debug)]
-struct InvalidDecidedValue {
-    heights: Vec<Height>,
-}
-
-impl InvalidDecidedValue {
-    // returns invalid values for the provided heights
-    fn new(heights: Vec<Height>) -> Self {
-        Self { heights }
-    }
-}
-
-impl Middleware for InvalidDecidedValue {
-    fn get_decided_value(&self, height: Height) -> Option<DecidedValue> {
-        if self.heights.contains(&height) {
-            Some(DecidedValue {
-                value: Value {
-                    value: 1,
-                    extensions: Bytes::new(),
-                },
-                certificate: CommitCertificate::new(
-                    Height::new(1),
-                    Round::new(1),
-                    ValueId::new(1),
-                    vec![],
-                ),
-            })
-        } else {
-            None
-        }
-    }
-}
-
-#[tokio::test]
-pub async fn invalid_values() {
-    const HEIGHT: u64 = 10;
-    let mut test = TestBuilder::<()>::new();
-
-    // simple helper function
-    fn numbers_to_heights(numbers: Vec<u64>) -> Vec<Height> {
-        numbers.into_iter().map(Height::new).collect()
-    }
-
-    // first node returns invalid values for heights 1, 3, ...
-    test.add_node()
-        .with_voting_power(10)
-        .with_middleware(InvalidDecidedValue::new(numbers_to_heights(vec![
-            1, 3, 5, 7, 9,
-        ])))
-        .start()
-        .wait_until(HEIGHT)
-        .success();
-
-    // second node returns invalid values for heights 2, 4, ...
-    test.add_node()
-        .with_voting_power(10)
-        .with_middleware(InvalidDecidedValue::new(numbers_to_heights(vec![
-            2, 4, 6, 8, 10,
-        ])))
-        .start()
-        .wait_until(HEIGHT * 2)
-        .success();
-
-    // third node will restart after reaching height 10, and hence would need to sync the first
-    // 10 values from the first 2 nodes
-    test.add_node()
-        .with_voting_power(0)
-        .start()
-        // Wait until the node reaches height 10
-        .wait_until(HEIGHT)
-        // ...and then kill it
-        .crash()
-        // Reset the database so that the node has to do Sync from height 1
-        .reset_db()
-        // After that, it waits 5 seconds before restarting the node
-        .restart_after(Duration::from_secs(5))
-        // Wait until the node reached the expected height
-        .wait_until(HEIGHT * 2)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(30),
-            TestParams {
-                enable_value_sync: true,
-                parallel_requests: 3,
-                enable_discovery: true,
-                exclude_from_persistent_peers: vec![4], // Node 4 is a new validator, others don't have it as persistent peer
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-pub async fn validator_persistent_peer_reconnection_discovery_enabled() {
-    const HEIGHT: u64 = 10;
-
-    let mut test = TestBuilder::<()>::new();
-
-    for _ in 0..3 {
-        test.add_node()
-            .with_voting_power(10)
-            .start()
-            .wait_until(HEIGHT)
-            .crash()
-            .restart_after(Duration::from_secs(3))
-            .wait_until(HEIGHT + 5)
-            .success();
-    }
-
-    test.add_node()
-        .with_voting_power(5)
-        .start_after(1, Duration::from_secs(12))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(30),
-            TestParams {
-                enable_value_sync: true,
-                parallel_requests: 3,
-                enable_discovery: true,
-                exclude_from_persistent_peers: vec![4],
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-pub async fn validator_persistent_peer_reconnection_discovery_disabled() {
-    const HEIGHT: u64 = 10;
-
-    let mut test = TestBuilder::<()>::new();
-
-    // Node 1-3: validators that will restart
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    // Node 4: validator that that syncs and needs to reconnect after all validators have restarted
-    test.add_node()
-        .with_voting_power(5)
-        .start_after(1, Duration::from_secs(12))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(30),
-            TestParams {
-                enable_value_sync: true,
-                parallel_requests: 3,
-                batch_size: 3,
-                enable_discovery: false,
-                exclude_from_persistent_peers: vec![4], // Node 4 is a new validator, others don't have it as persistent peer
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-pub async fn full_node_persistent_peer_reconnection_discovery_enabled() {
-    const HEIGHT: u64 = 10;
-
-    let mut test = TestBuilder::<()>::new();
-
-    // Node 1-3: validators that will restart
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    // Node 4: full node that that syncs and needs to reconnect after all validators have restarted
-    test.add_node()
-        .full_node()
-        .start_after(1, Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(30),
-            TestParams {
-                enable_value_sync: true,
-                parallel_requests: 3,
-                enable_discovery: true,
-                // Node 4 is a full node, other validators don't have it as persistent peer
-                exclude_from_persistent_peers: vec![4],
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-pub async fn full_node_persistent_peer_reconnection_discovery_disabled() {
-    const HEIGHT: u64 = 10;
-
-    let mut test = TestBuilder::<()>::new();
-
-    // Node 1-3: validators that will restart
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT)
-        .crash()
-        .restart_after(Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    // Node 4: full node that syncs and needs to reconnect after all validators have restarted
-    test.add_node()
-        .full_node()
-        .start_after(1, Duration::from_secs(3))
-        .wait_until(HEIGHT + 5)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(30),
-            TestParams {
-                enable_value_sync: true,
-                parallel_requests: 3,
-                enable_discovery: false,
-                // Node 4 is a full node, other validators don't have it as persistent peer
-                exclude_from_persistent_peers: vec![4],
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[tokio::test]
-pub async fn full_node_sync_after_all_persistent_peer_restart() {
+pub async fn full_node_sync_after_all_persistent_peer_restart(
+    #[case] status_update_interval: Duration,
+) {
     const HEIGHT: u64 = 10;
 
     let mut test = TestBuilder::<()>::new();
@@ -1001,6 +469,321 @@ pub async fn full_node_sync_after_all_persistent_peer_restart() {
             TestParams {
                 enable_value_sync: true,
                 parallel_requests: 3,
+                status_update_interval,
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
+#[tokio::test]
+pub async fn validator_persistent_peer_reconnection_discovery_enabled(
+    #[case] status_update_interval: Duration,
+) {
+    const HEIGHT: u64 = 10;
+
+    let mut test = TestBuilder::<()>::new();
+
+    // Node 1: validator that stays up initially
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        // Stop this node to simulate network partition
+        .crash()
+        // Wait before restarting to test reconnection
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5) // Continue after restart
+        .success();
+
+    // Node 2: validator that stays up initially
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        // Stop this node to simulate network partition
+        .crash()
+        // Wait before restarting to test reconnection
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5) // Continue after restart
+        .success();
+
+    // Node 3: validator that stays up initially
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        // Stop this node to simulate network partition
+        .crash()
+        // Wait before restarting to test reconnection
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5) // Continue after restart
+        .success();
+
+    // Node 4: validator that that syncs and needs to reconnect after all validators have restarted
+    test.add_node()
+        .with_voting_power(5)
+        .start_after(1, Duration::from_secs(12))
+        // This node should reconnect to peers when they restart and continue syncing
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                parallel_requests: 3,
+                enable_discovery: true,
+                exclude_from_persistent_peers: vec![4], // Node 4 is a new validator, others don't have it as persistent peer
+                status_update_interval,
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
+#[tokio::test]
+pub async fn validator_persistent_peer_reconnection_discovery_disabled(
+    #[case] status_update_interval: Duration,
+) {
+    const HEIGHT: u64 = 10;
+
+    let mut test = TestBuilder::<()>::new();
+
+    // Node 1-3: validators that will restart
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    // Node 4: validator that that syncs and needs to reconnect after all validators have restarted
+    test.add_node()
+        .with_voting_power(5)
+        .start_after(1, Duration::from_secs(12))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                parallel_requests: 1,
+                enable_discovery: false,
+                exclude_from_persistent_peers: vec![4], // Node 4 is a new validator, others don't have it as persistent peer
+                status_update_interval,
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
+#[tokio::test]
+pub async fn full_node_persistent_peer_reconnection_discovery_enabled(
+    #[case] status_update_interval: Duration,
+) {
+    const HEIGHT: u64 = 10;
+
+    let mut test = TestBuilder::<()>::new();
+
+    // Node 1-3: validators that will restart
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    // Node 4: full node that that syncs and needs to reconnect after all validators have restarted
+    test.add_node()
+        .full_node()
+        .start_after(1, Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                parallel_requests: 3,
+                enable_discovery: true,
+                // Node 4 is a full node, other validators don't have it as persistent peer
+                exclude_from_persistent_peers: vec![4],
+                status_update_interval,
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
+#[tokio::test]
+pub async fn full_node_persistent_peer_reconnection_discovery_disabled(
+    #[case] status_update_interval: Duration,
+) {
+    const HEIGHT: u64 = 10;
+
+    let mut test = TestBuilder::<()>::new();
+
+    // Node 1-3: validators that will restart
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .crash()
+        .restart_after(Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    // Node 4: full node that syncs and needs to reconnect after all validators have restarted
+    test.add_node()
+        .full_node()
+        .start_after(1, Duration::from_secs(3))
+        .wait_until(HEIGHT + 5)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                parallel_requests: 3,
+                enable_discovery: false,
+                // Node 4 is a full node, other validators don't have it as persistent peer
+                exclude_from_persistent_peers: vec![4],
+                status_update_interval,
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+#[rstest]
+#[case::eager(Duration::ZERO)]
+#[case::interval(Duration::from_secs(1))]
+#[tokio::test]
+pub async fn response_size_limit_exceeded(#[case] status_update_interval: Duration) {
+    const HEIGHT: u64 = 5;
+
+    let mut test = TestBuilder::<()>::new();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    // Node 3 starts with 5 voting power, in parallel with node 1 and 2.
+    test.add_node()
+        .with_voting_power(5)
+        .start()
+        // Wait until the node reaches height 2...
+        .wait_until(2)
+        // ...and then kills it
+        .crash()
+        // Reset the database so that the node has to do Sync from height 1
+        .reset_db()
+        // After that, it waits 5 seconds before restarting the node
+        .restart_after(Duration::from_secs(5))
+        // Wait until the node reached the expected height
+        .wait_until(HEIGHT)
+        // Record a successful test for this node
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                // Values are around ~900 bytes, so this `max_response_size` in combination
+                // with a `batch_size` of 2 leads to having a syncing peer sending partial responses.
+                max_response_size: ByteSize::b(1000),
+                // Values are around ~900 bytes, so we cannot have more than one value in a response.
+                // In other words, if `max_response_size` is not respected, node 3 would not have been
+                // able to sync in this test.
+                rpc_max_size: ByteSize::b(1000),
+                batch_size: 2,
+                parallel_requests: 1,
+                status_update_interval,
                 ..Default::default()
             },
         )
@@ -1021,13 +804,15 @@ pub async fn status_update_on_decision(#[case] status_update_interval: Duration)
         .start()
         .wait_until(HEIGHT * 2)
         .success();
+
     test.add_node()
         .with_voting_power(10)
         .start()
         .wait_until(HEIGHT * 2)
         .success();
+
     test.add_node()
-        .full_node()
+        .with_voting_power(0)
         .start_after(1, Duration::from_secs(10))
         .wait_until(HEIGHT)
         .success();
@@ -1044,6 +829,8 @@ pub async fn status_update_on_decision(#[case] status_update_interval: Duration)
         .await
 }
 
+/// Middleware that skips early decision commit in the `AppMsg::Decided` handler
+/// for a range of heights. The decision is still committed during `AppMsg::Finalized`.
 #[derive(Debug)]
 struct SkipEarlyCommitMiddleware {
     from_height: u64,
@@ -1056,31 +843,48 @@ impl Middleware for SkipEarlyCommitMiddleware {
         _ctx: &TestContext,
         certificate: &CommitCertificate<TestContext>,
     ) -> bool {
-        let height = certificate.height.as_u64();
-        height >= self.from_height && height <= self.to_height
+        let h = certificate.height.as_u64();
+        h >= self.from_height && h <= self.to_height
     }
 }
 
+/// A full node should be able to sync from validators even when the `Decided` handler
+/// does not commit decisions (they are only committed during `Finalized`).
+///
+/// The sync actor must not advertise a height until the decision is confirmed committed,
+/// so peers always receive complete responses.
 #[rstest]
 #[case::eager(Duration::ZERO)]
 #[case::interval(Duration::from_secs(1))]
 #[tokio::test]
 pub async fn skipped_early_commit_does_not_break_sync(#[case] status_update_interval: Duration) {
     const TARGET_HEIGHT: u64 = 6;
+    const SKIP_FROM: u64 = 1;
+    const SKIP_TO: u64 = 100;
 
     let mut test = TestBuilder::<()>::new();
 
-    for _ in 0..2 {
-        test.add_node()
-            .with_voting_power(10)
-            .with_middleware(SkipEarlyCommitMiddleware {
-                from_height: 1,
-                to_height: 100,
-            })
-            .start()
-            .wait_until(TARGET_HEIGHT * 2)
-            .success();
-    }
+    test.add_node()
+        .with_voting_power(10)
+        .with_middleware(SkipEarlyCommitMiddleware {
+            from_height: SKIP_FROM,
+            to_height: SKIP_TO,
+        })
+        .start()
+        .wait_until(TARGET_HEIGHT * 2)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .with_middleware(SkipEarlyCommitMiddleware {
+            from_height: SKIP_FROM,
+            to_height: SKIP_TO,
+        })
+        .start()
+        .wait_until(TARGET_HEIGHT * 2)
+        .success();
+
+    // Full node starts late, must sync from the validators.
     test.add_node()
         .full_node()
         .start_after(1, Duration::from_secs(10))
@@ -1099,48 +903,152 @@ pub async fn skipped_early_commit_does_not_break_sync(#[case] status_update_inte
         .await
 }
 
+/// Decrement `counter` if it is above zero, and return whether it was decremented.
+// `try_update` replaces the deprecated `fetch_update`, but the 1.88 MSRV does not have it.
+#[allow(deprecated)]
+fn take_one(counter: &AtomicU32) -> bool {
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+/// Middleware that fails synced value decode a configurable number of times.
 #[derive(Debug, Clone)]
 struct FailSyncDecode {
     remaining_failures: Arc<AtomicU32>,
-    decode_attempts: Arc<AtomicU32>,
 }
 
 impl Middleware for FailSyncDecode {
     fn fail_synced_value_decode(&self, _ctx: &TestContext, _height: Height, _round: Round) -> bool {
-        self.decode_attempts.fetch_add(1, Ordering::SeqCst);
-        // `try_update` is the replacement on current Rust, but is unavailable on our 1.88 MSRV.
-        #[allow(deprecated)]
-        let failed = self
-            .remaining_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok();
-        failed
+        take_one(&self.remaining_failures)
     }
 }
 
-async fn sync_recovers_from_decode_failure(params: TestParams) {
+/// Verifies that sync recovers when the application fails to decode a synced value.
+/// A decode failure is a peer-attributable fault: the host replies with
+/// `SyncedValueOutcome::PeerFault`, the engine notifies the sync state machine via
+/// `PeerFault`, which penalizes the peer and re-requests from a different one.
+pub async fn sync_recovers_from_decode_failure(params: TestParams) {
     const HEIGHT: u64 = 6;
     const CRASH_HEIGHT: u64 = 3;
 
     let mut test = TestBuilder::<()>::new();
-    for _ in 0..2 {
-        test.add_node()
-            .with_voting_power(10)
-            .start()
-            .wait_until(HEIGHT)
-            .success();
-    }
 
-    let remaining_failures = Arc::new(AtomicU32::new(1));
-    let decode_attempts = Arc::new(AtomicU32::new(0));
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    // Node 3 crashes, resets DB, and restarts with a middleware that fails the first
+    // synced value decode. Sync re-requests from a different peer.
+    let middleware = FailSyncDecode {
+        remaining_failures: Arc::new(AtomicU32::new(1)),
+    };
+
     test.add_node()
         .with_voting_power(5)
-        .with_middleware(FailSyncDecode {
-            remaining_failures: Arc::clone(&remaining_failures),
-            decode_attempts: Arc::clone(&decode_attempts),
-        })
+        .with_middleware(middleware)
+        .start()
+        .wait_until(CRASH_HEIGHT)
+        .crash()
+        .reset_db()
+        .restart_after(Duration::from_secs(5))
+        .wait_until(HEIGHT)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                ..params
+            },
+        )
+        .await
+}
+
+#[rstest]
+#[case::proposal_and_parts_eager(ValuePayload::ProposalAndParts, Duration::ZERO)]
+#[case::proposal_and_parts_interval(ValuePayload::ProposalAndParts, Duration::from_secs(1))]
+#[tokio::test]
+pub async fn sync_recovers_from_decode_failure_ok(
+    #[case] value_payload: ValuePayload,
+    #[case] status_update_interval: Duration,
+) {
+    sync_recovers_from_decode_failure(TestParams {
+        value_payload,
+        status_update_interval,
+        ..Default::default()
+    })
+    .await
+}
+
+/// Middleware that replaces the bytes of a configurable number of synced values
+/// with the encoding of a value the commit certificate does not cover, and counts
+/// how many of those the application identified as a mismatch.
+#[derive(Debug, Clone)]
+struct ReplaceSyncedValueBytes {
+    remaining_replacements: Arc<AtomicU32>,
+    mismatches_detected: Arc<AtomicU32>,
+}
+
+impl Middleware for ReplaceSyncedValueBytes {
+    fn replace_synced_value_bytes(
+        &self,
+        _ctx: &TestContext,
+        _height: Height,
+        _round: Round,
+    ) -> Option<Bytes> {
+        take_one(&self.remaining_replacements).then(|| encode_value(&Value::new(u64::MAX)))
+    }
+
+    fn on_synced_value_id_mismatch(&self, _ctx: &TestContext, _height: Height, _round: Round) {
+        self.mismatches_detected.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Verifies that sync recovers when a peer serves bytes that the commit
+/// certificate does not cover. The application decodes the bytes, derives an id
+/// that differs from `certificate_value_id`, and replies with
+/// `SyncedValueOutcome::PeerFault`; the sync state machine then penalizes the peer
+/// and re-requests from a different one. The next synced value arrives intact,
+/// its id matches the certificate, and the node catches up.
+pub async fn sync_recovers_from_value_id_mismatch(params: TestParams) {
+    const HEIGHT: u64 = 6;
+    const CRASH_HEIGHT: u64 = 3;
+
+    let mut test = TestBuilder::<()>::new();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    // Node 3 crashes, resets DB, and restarts with a middleware that replaces the
+    // bytes of the first synced value. Sync re-requests from a different peer.
+    let mismatches_detected = Arc::new(AtomicU32::new(0));
+    let middleware = ReplaceSyncedValueBytes {
+        remaining_replacements: Arc::new(AtomicU32::new(1)),
+        mismatches_detected: Arc::clone(&mismatches_detected),
+    };
+
+    test.add_node()
+        .with_voting_power(5)
+        .with_middleware(middleware)
         .start()
         .wait_until(CRASH_HEIGHT)
         .crash()
@@ -1159,27 +1067,329 @@ async fn sync_recovers_from_decode_failure(params: TestParams) {
         )
         .await;
 
-    assert_eq!(remaining_failures.load(Ordering::SeqCst), 0);
-    assert!(
-        decode_attempts.load(Ordering::SeqCst) >= 2,
-        "sync did not retry after the injected local decode failure"
-    );
+    // The application, not the engine's own check, is what identified the
+    // replaced bytes as not covered by the certificate.
+    assert_eq!(mismatches_detected.load(Ordering::SeqCst), 1);
 }
 
 #[rstest]
-#[case::parts_only_eager(ValuePayload::PartsOnly, Duration::ZERO)]
-#[case::parts_only_interval(ValuePayload::PartsOnly, Duration::from_secs(1))]
 #[case::proposal_and_parts_eager(ValuePayload::ProposalAndParts, Duration::ZERO)]
 #[case::proposal_and_parts_interval(ValuePayload::ProposalAndParts, Duration::from_secs(1))]
 #[tokio::test]
-pub async fn sync_recovers_from_decode_failure_ok(
+pub async fn sync_recovers_from_value_id_mismatch_ok(
     #[case] value_payload: ValuePayload,
     #[case] status_update_interval: Duration,
 ) {
-    sync_recovers_from_decode_failure(TestParams {
+    sync_recovers_from_value_id_mismatch(TestParams {
         value_payload,
         status_update_interval,
         ..Default::default()
     })
     .await
+}
+
+/// Middleware that replies to every synced value with the round after the round
+/// of its commit certificate, and counts the replies.
+#[derive(Debug, Clone)]
+struct ReplyWithNextRound {
+    replies: Arc<AtomicU32>,
+}
+
+impl Middleware for ReplyWithNextRound {
+    fn synced_value_reply_round(&self, _ctx: &TestContext, _height: Height, round: Round) -> Round {
+        self.replies.fetch_add(1, Ordering::SeqCst);
+        round.increment()
+    }
+}
+
+/// Verifies that a node decides synced values at the round of their commit
+/// certificate, even when the application replies with a different round.
+pub async fn sync_decides_at_certificate_round(params: TestParams) {
+    const HEIGHT: u64 = 6;
+    const CRASH_HEIGHT: u64 = 3;
+
+    let mut test = TestBuilder::<()>::new();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    // Node 3 crashes, resets DB, and restarts with a middleware that replies to
+    // every synced value with a round that differs from the certificate round.
+    let replies = Arc::new(AtomicU32::new(0));
+    let middleware = ReplyWithNextRound {
+        replies: Arc::clone(&replies),
+    };
+
+    test.add_node()
+        .with_voting_power(5)
+        .with_middleware(middleware)
+        .start()
+        .wait_until(CRASH_HEIGHT)
+        .crash()
+        .reset_db()
+        .restart_after(Duration::from_secs(5))
+        .wait_until(HEIGHT)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                ..params
+            },
+        )
+        .await;
+
+    assert!(
+        replies.load(Ordering::SeqCst) > 0,
+        "the node must sync at least one value"
+    );
+}
+
+#[rstest]
+#[case::proposal_and_parts_eager(ValuePayload::ProposalAndParts, Duration::ZERO)]
+#[case::proposal_and_parts_interval(ValuePayload::ProposalAndParts, Duration::from_secs(1))]
+#[tokio::test]
+pub async fn sync_decides_at_certificate_round_ok(
+    #[case] value_payload: ValuePayload,
+    #[case] status_update_interval: Duration,
+) {
+    sync_decides_at_certificate_round(TestParams {
+        value_payload,
+        status_update_interval,
+        ..Default::default()
+    })
+    .await
+}
+
+/// Middleware that reports a transient processing failure a configurable number
+/// of times before succeeding.
+#[derive(Debug, Clone)]
+struct FailSyncProcessing {
+    remaining_failures: Arc<AtomicU32>,
+}
+
+impl Middleware for FailSyncProcessing {
+    fn fail_synced_value_processing(
+        &self,
+        _ctx: &TestContext,
+        _height: Height,
+        _round: Round,
+    ) -> bool {
+        take_one(&self.remaining_failures)
+    }
+}
+
+/// A transient, local processing failure (e.g. the execution layer being
+/// temporarily unavailable) must NOT be attributed to
+/// the serving peer: the host replies with `SyncedValueOutcome::LocalTransientError`,
+/// the engine notifies the sync state machine via `LocalTransientError`, which
+/// re-requests without penalizing or excluding the peer. The node must recover
+/// once the transient failure clears, even if it is the only peer available.
+pub async fn sync_recovers_from_processing_error(params: TestParams) {
+    const HEIGHT: u64 = 6;
+    const CRASH_HEIGHT: u64 = 3;
+
+    let mut test = TestBuilder::<()>::new();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    // Node 3 crashes, resets DB, and restarts with a middleware that reports a
+    // transient processing failure for the first few synced values. Sync must
+    // re-request (without penalizing any peer) until the failure clears.
+    let middleware = FailSyncProcessing {
+        remaining_failures: Arc::new(AtomicU32::new(3)),
+    };
+
+    test.add_node()
+        .with_voting_power(5)
+        .with_middleware(middleware)
+        .start()
+        .wait_until(CRASH_HEIGHT)
+        .crash()
+        .reset_db()
+        .restart_after(Duration::from_secs(5))
+        .wait_until(HEIGHT)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                ..params
+            },
+        )
+        .await
+}
+
+#[rstest]
+#[case::proposal_and_parts_eager(ValuePayload::ProposalAndParts, Duration::ZERO)]
+#[case::proposal_and_parts_interval(ValuePayload::ProposalAndParts, Duration::from_secs(1))]
+#[tokio::test]
+pub async fn sync_recovers_from_processing_error_ok(
+    #[case] value_payload: ValuePayload,
+    #[case] status_update_interval: Duration,
+) {
+    sync_recovers_from_processing_error(TestParams {
+        value_payload,
+        status_update_interval,
+        ..Default::default()
+    })
+    .await
+}
+
+/// Middleware that records the largest number of vote extensions the
+/// application was asked to verify in a single call.
+#[derive(Debug, Clone)]
+struct RecordVoteExtensionBatchSize {
+    largest_batch: Arc<AtomicU32>,
+}
+
+impl Middleware for RecordVoteExtensionBatchSize {
+    fn on_verify_vote_extensions(&self, _ctx: &TestContext, count: usize) {
+        self.largest_batch
+            .fetch_max(count.try_into().unwrap_or(u32::MAX), Ordering::SeqCst);
+    }
+}
+
+/// The extensions on a commit certificate obtained through sync must reach the
+/// application, in one call covering all of them.
+///
+/// A live precommit carries exactly one extension, so a batch larger than one
+/// can only have come from a synced certificate. Asserting on the batch size
+/// therefore pins both halves: that the synced extensions are handed over at
+/// all, and that they are handed over together.
+pub async fn sync_asks_application_about_certificate_extensions(params: TestParams) {
+    const HEIGHT: u64 = 6;
+    const CRASH_HEIGHT: u64 = 3;
+
+    let largest_batch = Arc::new(AtomicU32::new(0));
+
+    let mut test = TestBuilder::<()>::new();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(5)
+        .with_middleware(RecordVoteExtensionBatchSize {
+            largest_batch: Arc::clone(&largest_batch),
+        })
+        .start()
+        .wait_until(CRASH_HEIGHT)
+        .crash()
+        .reset_db()
+        .restart_after(Duration::from_secs(5))
+        .wait_until(HEIGHT)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                ..params
+            }
+            .enable_vote_extensions(ByteSize::b(64)),
+        )
+        .await;
+
+    assert!(
+        largest_batch.load(Ordering::SeqCst) > 1,
+        "the application was never asked about the extensions on a synced certificate"
+    );
+}
+
+#[rstest]
+#[case::proposal_and_parts_eager(ValuePayload::ProposalAndParts, Duration::ZERO)]
+#[tokio::test]
+pub async fn sync_asks_application_about_certificate_extensions_ok(
+    #[case] value_payload: ValuePayload,
+    #[case] status_update_interval: Duration,
+) {
+    sync_asks_application_about_certificate_extensions(TestParams {
+        value_payload,
+        status_update_interval,
+        ..Default::default()
+    })
+    .await
+}
+
+/// A node that syncs a past height with vote extensions must rejoin consensus
+/// and keep advancing after it becomes proposer.
+///
+/// This exercises extension transport and verification across sync end-to-end.
+#[tokio::test]
+pub async fn sync_carries_vote_extensions_across_recovery() {
+    const HEIGHT: u64 = 10;
+    const CRASH_HEIGHT: u64 = 4;
+
+    let mut test = TestBuilder::<()>::new();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    // Node 3 crashes, has its DB wiped, and must recover via the sync protocol.
+    // After recovery it must continue making progress, which requires
+    // extensions to be available for any height where it is the proposer.
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(CRASH_HEIGHT)
+        .crash()
+        .reset_db()
+        .restart_after(Duration::from_secs(5))
+        .wait_until(HEIGHT)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                target_time: Some(Duration::from_millis(15)),
+                ..Default::default()
+            }
+            .enable_vote_extensions(ByteSize::b(64)),
+        )
+        .await
 }

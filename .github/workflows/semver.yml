@@ -34,6 +34,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      BASELINE_REV: ${{ github.event.pull_request.base.sha }}
     permissions:
       pull-requests: write # Necessary to post comments on PRs
       contents: read
@@ -41,6 +43,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - name: Fetch the pull request base
+        run: git fetch --depth=1 origin "$BASELINE_REV"
       - uses: actions-rust-lang/setup-rust-toolchain@1780873c7b576612439a134613cc4cc74ce5538c # v1.15.2
         with:
           toolchain: 1.90.0
@@ -51,26 +55,27 @@ jobs:
           tool: cargo-semver-checks
       - name: Extract branch name
         shell: bash
-        run: echo "branch=${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}" >> $GITHUB_OUTPUT
+        run: echo "branch=${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}" >> "$GITHUB_OUTPUT"
         id: extract_branch
       - name: Restore Rustdoc cache
         id: restore-cache-rustdoc
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: code/target/semver-checks/cache
-          key: ${{ runner.os }}-semver-${{ steps.extract_branch.outputs.branch }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-semver-${{ steps.extract_branch.outputs.branch }}-${{ env.BASELINE_REV }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-semver-${{ steps.extract_branch.outputs.branch }}
+            ${{ runner.os }}-semver-${{ steps.extract_branch.outputs.branch }}-${{ env.BASELINE_REV }}-
       - name: Check semver
         id: semver-check
         run: |
           # Capture current version
           current_version=$(grep -m 1 "version" code/Cargo.toml | cut -d'"' -f2)
-          echo "current_version=$current_version" >> $GITHUB_OUTPUT
+          echo "current_version=$current_version" >> "$GITHUB_OUTPUT"
 
           # Run the checks and capture output
           output_file="semver_check_output.txt"
           if cargo semver-checks \
+            --baseline-rev "$BASELINE_REV" \
             --package arc-malachitebft-core-types \
             --package arc-malachitebft-core-consensus \
             --package arc-malachitebft-engine \
@@ -83,20 +88,20 @@ jobs:
             --manifest-path code/Cargo.toml \
             > "$output_file" 2>&1; then
             echo "::success::Semver check passed"
-            echo "has_violations=false" >> $GITHUB_OUTPUT
+            echo "has_violations=false" >> "$GITHUB_OUTPUT"
           else
             echo "::error::Semver check failed"
-            echo "has_violations=true" >> $GITHUB_OUTPUT
+            echo "has_violations=true" >> "$GITHUB_OUTPUT"
             cat "$output_file"
           fi
 
           # Extract package name and required version bump from output
           if grep -q "semver requires new major version" "$output_file"; then
-            echo "version_bump=major" >> $GITHUB_OUTPUT
+            echo "version_bump=major" >> "$GITHUB_OUTPUT"
           elif grep -q "semver requires new minor version" "$output_file"; then
-            echo "version_bump=minor" >> $GITHUB_OUTPUT
+            echo "version_bump=minor" >> "$GITHUB_OUTPUT"
           else
-            echo "version_bump=unknown" >> $GITHUB_OUTPUT
+            echo "version_bump=unknown" >> "$GITHUB_OUTPUT"
           fi
         continue-on-error: true
       - name: Save Rustdoc cache
@@ -104,7 +109,7 @@ jobs:
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: code/target/semver-checks/cache
-          key: ${{ runner.os }}-semver-${{ steps.extract_branch.outputs.branch }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-semver-${{ steps.extract_branch.outputs.branch }}-${{ env.BASELINE_REV }}-${{ hashFiles('**/Cargo.lock') }}
       - name: Post comment on PR if violation found
         if: steps.semver-check.outputs.has_violations == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0

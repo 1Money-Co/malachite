@@ -2,8 +2,8 @@ use libp2p::{identify, swarm::ConnectionId, PeerId, Swarm};
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::BootstrapProtocol, request::RequestData, util::strip_peer_id_from_multiaddr, Discovery,
-    DiscoveryClient, OutboundState, State,
+    config::BootstrapProtocol, util::eq_ignore_peer_id, Discovery, DiscoveryClient, OutboundState,
+    State,
 };
 
 impl<C> Discovery<C>
@@ -95,11 +95,9 @@ where
                 // Note: This only matches if peer uses port reuse (source port == listen port).
                 // With ephemeral source ports, peer gets identified as bootstrap when we
                 // later dial their configured listen address.
-                let remote_addr_stripped = strip_peer_id_from_multiaddr(remote_addr);
-                listen_addrs.iter().any(|bootstrap_addr| {
-                    let bootstrap_stripped = strip_peer_id_from_multiaddr(bootstrap_addr);
-                    remote_addr_stripped == bootstrap_stripped
-                })
+                listen_addrs
+                    .iter()
+                    .any(|bootstrap_addr| eq_ignore_peer_id(remote_addr, bootstrap_addr))
             } else {
                 // No connection info available, cannot verify
                 debug!(
@@ -144,15 +142,13 @@ where
         // Match peer against bootstrap nodes
         self.update_bootstrap_node_peer_id(connection_id, peer_id);
 
-        if self.config.persistent_peers_only && !self.is_persistent_peer(&peer_id) {
+        if !self.allows_peer_under_policy(&peer_id) {
             warn!(
                 peer = %peer_id, %connection_id,
                 "Rejecting connection from non-persistent peer as persistent_peers_only mode is on"
             );
 
-            self.controller
-                .close
-                .add_to_queue((peer_id, connection_id), None);
+            self.reject_unaccepted_connection(swarm, peer_id, connection_id);
 
             return is_already_connected;
         }
@@ -229,26 +225,23 @@ where
             } else if self.state == State::Idle
                 && self.outbound_peers.len() < self.config.num_outbound_peers
             {
-                // If the initial discovery process is done and did not find enough peers,
-                // the peer will be outbound, otherwise it is ephemeral, except if later
-                // the peer is requested to be persistent (inbound).
+                // The initial discovery process is done and did not find enough peers.
+                // Hold the connection as ephemeral and let the configured selector fill
+                // the free outbound slots from every discovered peer, rather than
+                // granting them to whoever happens to connect first. The queued close
+                // is a no-op if the selector picks this peer, since a connection is only
+                // closed while it is still neither outbound nor inbound.
                 debug!(
                     peer = %peer_id, %connection_id,
-                    "Connection is outbound (incomplete initial discovery)"
+                    "Connection is ephemeral pending outbound selection (incomplete initial discovery)"
                 );
 
-                self.outbound_peers.insert(peer_id, OutboundState::Pending);
+                self.controller.close.add_to_queue(
+                    (peer_id, connection_id),
+                    Some(self.config.ephemeral_connection_timeout),
+                );
 
-                self.controller
-                    .connect_request
-                    .add_to_queue(RequestData::new(peer_id), None);
-
-                if self.outbound_peers.len() >= self.config.num_outbound_peers {
-                    debug!(
-                        count = self.outbound_peers.len(),
-                        "Minimum number of peers reached"
-                    );
-                }
+                self.select_outbound_peers(swarm);
             } else {
                 debug!(peer = %peer_id, %connection_id, "Connection is ephemeral");
 
@@ -280,7 +273,12 @@ where
                     .dial
                     .is_done_on(&crate::controller::PeerData::PeerId(peer_id));
 
-            if we_dialed {
+            // Check if the peer previously occupied a slot (either inbound or outbound)
+            if self.outbound_peers.contains_key(&peer_id) {
+                debug!(peer = %peer_id, %connection_id, "Connection is outbound");
+            } else if self.inbound_peers.contains(&peer_id) {
+                debug!(peer = %peer_id, %connection_id, "Connection is inbound");
+            } else if we_dialed {
                 // Accept all peers we dial (no capacity check)
                 // When discovery is disabled, these are explicitly configured peers
                 debug!(peer = %peer_id, %connection_id, "Connection is outbound");

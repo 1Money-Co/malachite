@@ -5,8 +5,8 @@ use malachitebft_app::engine::util::streaming::{StreamContent, StreamId, StreamM
 use malachitebft_codec::{Codec, HasEncodedLen};
 use malachitebft_core_consensus::{LivenessMsg, ProposedValue, SignedConsensusMsg};
 use malachitebft_core_types::{
-    CommitCertificate, CommitSignature, NilOrVal, PolkaCertificate, PolkaSignature, Round,
-    RoundCertificate, RoundCertificateType, RoundSignature, SignedExtension, SignedProposal,
+    ExtendedCommitCertificate, ExtendedCommitSignature, NilOrVal, PolkaCertificate, PolkaSignature,
+    Round, RoundCertificate, RoundCertificateType, RoundSignature, SignedExtension, SignedProposal,
     SignedVote, ValidatorProof, Validity,
 };
 use malachitebft_proto::{Error as ProtoError, Protobuf};
@@ -340,7 +340,8 @@ impl Codec<sync::Status<TestContext>> for ProtobufCodec {
             .ok_or_else(|| ProtoError::missing_field::<proto::Status>("peer_id"))?;
 
         Ok(sync::Status {
-            peer_id: PeerId::from_bytes(proto_peer_id.id.as_ref()).unwrap(),
+            peer_id: PeerId::from_bytes(proto_peer_id.id.as_ref())
+                .map_err(|e| ProtoError::Other(format!("Invalid peer_id: {e}")))?,
             tip_height: Height::new(proto.height),
             history_min_height: Height::new(proto.earliest_height),
         })
@@ -469,7 +470,9 @@ pub fn encode_synced_value(
 ) -> Result<proto::SyncedValue, ProtoError> {
     Ok(proto::SyncedValue {
         value_bytes: synced_value.value_bytes.clone(),
-        certificate: Some(encode_commit_certificate(&synced_value.certificate)?),
+        certificate: Some(encode_extended_commit_certificate(
+            &synced_value.certificate,
+        )?),
     })
 }
 
@@ -482,7 +485,7 @@ pub fn decode_synced_value(
 
     Ok(sync::RawDecidedValue {
         value_bytes: proto.value_bytes,
-        certificate: decode_commit_certificate(certificate)?,
+        certificate: decode_extended_commit_certificate(certificate)?,
     })
 }
 
@@ -541,58 +544,65 @@ pub(crate) fn decode_polka_certificate(
     })
 }
 
-pub fn decode_commit_certificate(
-    certificate: proto::CommitCertificate,
-) -> Result<CommitCertificate<TestContext>, ProtoError> {
+pub fn decode_extended_commit_certificate(
+    certificate: proto::ExtendedCommitCertificate,
+) -> Result<ExtendedCommitCertificate<TestContext>, ProtoError> {
     let value_id = certificate
         .value_id
-        .ok_or_else(|| ProtoError::missing_field::<proto::CommitCertificate>("value_id"))
+        .ok_or_else(|| ProtoError::missing_field::<proto::ExtendedCommitCertificate>("value_id"))
         .and_then(ValueId::from_proto)?;
 
-    let commit_signatures = certificate
+    let signatures = certificate
         .signatures
         .into_iter()
-        .map(|sig| -> Result<CommitSignature<TestContext>, ProtoError> {
-            let address = sig.validator_address.ok_or_else(|| {
-                ProtoError::missing_field::<proto::CommitCertificate>("validator_address")
-            })?;
-            let signature = sig.signature.ok_or_else(|| {
-                ProtoError::missing_field::<proto::CommitCertificate>("signature")
-            })?;
-            let signature = decode_signature(signature)?;
-            let address = Address::from_proto(address)?;
-            Ok(CommitSignature::new(address, signature))
-        })
+        .map(
+            |sig| -> Result<ExtendedCommitSignature<TestContext>, ProtoError> {
+                let address = sig.validator_address.ok_or_else(|| {
+                    ProtoError::missing_field::<proto::ExtendedCommitCertificate>(
+                        "validator_address",
+                    )
+                })?;
+                let signature = sig.signature.ok_or_else(|| {
+                    ProtoError::missing_field::<proto::ExtendedCommitCertificate>("signature")
+                })?;
+                let signature = decode_signature(signature)?;
+                let address = Address::from_proto(address)?;
+                let extension = sig.extension.map(decode_extension).transpose()?;
+                Ok(ExtendedCommitSignature::new(address, signature, extension))
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
 
-    let certificate = CommitCertificate {
+    Ok(ExtendedCommitCertificate {
         height: Height::new(certificate.height),
         round: Round::new(certificate.round),
         value_id,
-        commit_signatures,
-    };
-
-    Ok(certificate)
+        commit_signatures: signatures,
+    })
 }
 
-pub fn encode_commit_certificate(
-    certificate: &CommitCertificate<TestContext>,
-) -> Result<proto::CommitCertificate, ProtoError> {
-    Ok(proto::CommitCertificate {
+pub fn encode_extended_commit_certificate(
+    certificate: &ExtendedCommitCertificate<TestContext>,
+) -> Result<proto::ExtendedCommitCertificate, ProtoError> {
+    Ok(proto::ExtendedCommitCertificate {
         height: certificate.height.as_u64(),
         round: certificate.round.as_u32().expect("round should not be nil"),
         value_id: Some(certificate.value_id.to_proto()?),
         signatures: certificate
             .commit_signatures
             .iter()
-            .map(|sig| -> Result<proto::CommitSignature, ProtoError> {
-                let address = sig.address.to_proto()?;
-                let signature = encode_signature(&sig.signature);
-                Ok(proto::CommitSignature {
-                    validator_address: Some(address),
-                    signature: Some(signature),
-                })
-            })
+            .map(
+                |sig| -> Result<proto::ExtendedCommitSignature, ProtoError> {
+                    let address = sig.address.to_proto()?;
+                    let signature = encode_signature(&sig.signature);
+                    let extension = sig.extension.as_ref().map(encode_extension).transpose()?;
+                    Ok(proto::ExtendedCommitSignature {
+                        validator_address: Some(address),
+                        signature: Some(signature),
+                        extension,
+                    })
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?,
     })
 }
@@ -688,6 +698,33 @@ mod tests {
     use crate::{Address, Height, ValueId};
     use malachitebft_core_types::{NilOrVal, PolkaSignature, Round, RoundSignature, VoteType};
     use malachitebft_signing_ed25519::Signature;
+    use malachitebft_sync as sync;
+    use prost::Message;
+
+    #[test]
+    fn status_decode_rejects_invalid_peer_id() {
+        let proto = proto::Status {
+            peer_id: Some(proto::PeerId {
+                id: Bytes::from_static(&[0xff, 0x00]),
+            }),
+            height: 1,
+            earliest_height: 0,
+        };
+
+        let decoded: Result<sync::Status<crate::TestContext>, _> =
+            ProtobufCodec.decode(Bytes::from(proto.encode_to_vec()));
+        let err = decoded.expect_err("invalid peer id is rejected");
+
+        match err {
+            ProtoError::Other(message) => {
+                assert!(
+                    message.starts_with("Invalid peer_id:"),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected ProtoError::Other, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_polka_certificate_encode_decode() {

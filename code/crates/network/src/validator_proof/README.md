@@ -16,13 +16,14 @@ The receiving peer verifies the signature and, if valid, marks the peer as a ver
 
 ## Wire Format
 
-This is a **one-way message** with no response (per ADR-006).
+This is a **one-way message** (per ADR-006). It is carried over `request_response`, but the response carries no bytes — it exists only to let the handler complete and close the stream, and is not a delivery acknowledgement.
 
 ### Transport Framing (implementation choice)
 
-The network layer (`codec.rs`) uses `unsigned-varint` length-delimited framing:
+The network layer (`codec.rs`) frames the request with `unsigned-varint` length-delimited framing:
 ```
-[unsigned-varint length prefix][proof_bytes]
+Request:  [unsigned-varint length prefix][proof_bytes]
+Response: <no bytes>
 ```
 
 This is consistent with libp2p's request-response and identify protocols. The codec also enforces a 1KB max message size (proofs are ~150 bytes for ed25519: 32-byte public key + 38-byte peer_id + 64-byte signature + serialization overhead).
@@ -54,14 +55,14 @@ The validator proof state is split between two locations:
 
 | Field | Type | Purpose |
 |-------|------|---------|
+| `inner` | `request_response::Behaviour<Codec>` | Carries the one-way proof (request) and empty response |
 | `proof_bytes` | `Option<Bytes>` | Our proof to send (set once at startup if the node has a consensus key) |
 | `proofs_received` | `HashSet<PeerId>` | Peers we've received from (anti-spam, cleared when last connection closes) |
-| `listening` | `bool` | Whether the listener task has been spawned |
 
-Connection tracking uses libp2p's built-in `other_established` (on `ConnectionEstablished`)
-and `remaining_established` (on `ConnectionClosed`) instead of maintaining a separate map.
-Proof is sent only on first connection (`other_established == 0`); state is cleaned up when the
-last connection closes (`remaining_established == 0`).
+Connection tracking uses libp2p's built-in `remaining_established` (on `ConnectionClosed`)
+instead of maintaining a separate map. Proof is sent on every new connection so a peer
+whose connection count diverged can still receive it; session state is cleaned up when
+the last connection closes (`remaining_established == 0`).
 
 All session state is cleared when the last connection to a peer closes, allowing fresh
 exchange on reconnect.
@@ -73,7 +74,7 @@ exchange on reconnect.
 | `PeerInfo::consensus_public_key` | `Option<Vec<u8>>` | Stored public key from a verified proof. Used to re-evaluate validator status on validator set changes without needing a new proof. |
 | `PeerInfo::consensus_address` | `Option<String>` | Derived address (set if public key matches a validator in the set, cleared if not). Used for display/metrics. |
 | `PeerInfo::peer_type` | `PeerType` | Updated to `Validator` when proof is verified and key is in set. Updated on every validator set change via `reclassify_peers()`. |
-| `pending_verified_proofs` | `HashMap<PeerId, Vec<u8>>` | Buffer for proofs verified before Identify completes (proof and Identify arrive in either order). Applied when `update_peer()` creates the `PeerInfo`. |
+| `pending_verified_proofs` | `HashMap<PeerId, Vec<u8>>` | Buffer for proofs verified before Identify completes (proof and Identify arrive in either order). Applied when `update_peer()` creates the `PeerInfo`. Dropped on the peer's last close; a verdict that arrives after that close is not stored. |
 
 The split is because the **behaviour** handles the protocol mechanics
 (when to send, what we've seen, anti-spam), while the **network state** handles the
@@ -83,7 +84,6 @@ durable classification (has this peer's proof been verified? are they in the val
 
 | Channel | Direction | Type | Purpose |
 |---------|-----------|------|---------|
-| `events_tx/rx` | Send/Listener tasks → Behaviour | `mpsc::unbounded` | Internal: proof protocol results to behaviour's `poll()` |
 | `tx_event` | Network task → Engine | `mpsc::channel(32)` | Network events (including `ValidatorProofReceived`) |
 | `tx_ctrl` | Engine → Network task | `mpsc::channel(32)` | Control messages (including `ValidatorProofVerified`) |
 
@@ -98,19 +98,18 @@ durable classification (has this peer's proof been verified? are they in the val
 
   behaviour.rs
   ┌──────────────────────────────────────────────────────────────────────────┐
-  │ on_connection_established()                                              │
-  │   ├─ Check: other_established == 0? (first connection to peer)           │
-  │   └─ send_proof()                                                        │
-  │        ├─ Check: proof_bytes.is_some()?                                  │
-  │        └─ spawn protocol::send_proof task                                │
+  │ on_swarm_event(ConnectionEstablished)                                    │
+  │   ├─ Check: proof_bytes.is_some()?                                       │
+  │   └─ send_request once per established connection                        │
+  │      (request_response picks a connection with request_id % n)           │
   └──────────────────────────────────────────────────────────────────────────┘
                                   │
                                   ▼
-  protocol.rs
+  request_response
   ┌──────────────────────────────────────────────────────────────────────────┐
-  │ send_proof()                                                             │
-  │   └─ open_stream → write_proof → close                                   │
-  │   └─ Return: Event::ProofSent or Event::ProofSendFailed                  │
+  │ write_request (proof) → read empty response                              │
+  │   └─ Event::Message{Response} → Event::ProofSent                         │
+  │   └─ Event::OutboundFailure   → Event::ProofSendFailed                   │
   └──────────────────────────────────────────────────────────────────────────┘
 
 
@@ -122,10 +121,13 @@ durable classification (has this peer's proof been verified? are they in the val
   ┌──────────────────────────────────────────────────────────────────────────┐
   │ behaviour.set_proof(proof_bytes)  — once at startup                      │
   │                                                                          │
-  │ On every new connection (ConnectionEstablished):                          │
-  │   └─ behaviour.send_proof(peer_id)                                       │
-  │       └─ (dedup via other_established == 0 check)                        │
+  │ On every new connection to a peer:                                        │
+  │   └─ send_request once per established connection                        │
   └──────────────────────────────────────────────────────────────────────────┘
+
+  ProofSent marks local send completion, not confirmed delivery. Every new
+  connection sends the proof again so a peer whose connection count diverged
+  still receives it.
 
   The proof is a static binding of (public_key, peer_id) and does not change
   with validator set membership. Whether the receiver classifies the sender
@@ -135,31 +137,35 @@ durable classification (has this peer's proof been verified? are they in the val
 ### Receiving Proof
 
 ```
-  protocol.rs
+  request_response + codec
   ┌──────────────────────────────────────────────────────────────────────────┐
-  │ recv_proof() - incoming stream                                           │
-  │   └─ Check: message size (codec, 1KB max)                                │
-  │   └─ Return: Event::ProofReceived or Event::ProofReceiveFailed           │
+  │ read_request - inbound proof (per-connection handler)                    │
+  │   └─ Well-framed within 1KB → ProofRequest::Proof(bytes)                 │
+  │   └─ Framing error / oversized / truncated / read timeout                │
+  │        → ProofRequest::Malformed (delivered in-band, never an Err)       │
+  │   └─ Event::Message{Request}                                             │
   └──────────────────────────────────────────────────────────────────────────┘
                                   │
                                   ▼
   behaviour.rs
   ┌──────────────────────────────────────────────────────────────────────────┐
-  │ poll() - process protocol events (called from swarm.select_next_some())  │
-  │   └─ ProofReceiveFailed → ToSwarm::CloseConnection (DISCONNECT)          │
-  │   └─ ProofSendFailed → forward to swarm (allow retry)                    │
-  │   └─ ProofReceived:                                                      │
-  │        └─ Check: peer in proofs_received? (ANTI-SPAM)                    │
-  │             └─ If yes → ToSwarm::CloseConnection (DISCONNECT)            │
-  │        └─ Add peer to proofs_received                                    │
-  │        └─ Forward event to swarm                                         │
-  │   └─ ProofSent → forward to swarm                                        │
+  │ poll() - translate inner events (drains inner.poll())                    │
+  │   └─ Message{Request} → classify_request:                               │
+  │        └─ Malformed → CloseConnection (DISCONNECT)                       │
+  │        └─ Proof, peer already recorded → ignore extra copy               │
+  │        └─ Proof, first this session → record, send empty resp, ProofRecv │
+  │   └─ Message{Response} → ProofSent                                       │
+  │   └─ OutboundFailure   → ProofSendFailed                                 │
+  │   └─ InboundFailure    → ignored (post-delivery stream-close race)       │
+  │   └─ (all other inner ToSwarm actions forwarded unchanged)              │
   └──────────────────────────────────────────────────────────────────────────┘
                                   │
                                   ▼
   network/lib.rs
   ┌──────────────────────────────────────────────────────────────────────────┐
   │ handle_validator_proof_event()                                           │
+  │   ├─ Check: peer admitted under persistent_peers_only?                   │
+  │   │    └─ If not → drop                                                  │
   │   └─ Forward: Event::ValidatorProofReceived{peer_id, proof_bytes}        │
   └──────────────────────────────────────────────────────────────────────────┘
                                   │
@@ -189,7 +195,7 @@ durable classification (has this peer's proof been verified? are they in the val
   │ CtrlMsg::ValidatorProofVerified                                          │
   │   ├─ Check: result.is_verified()?                                        │
   │   │    └─ If invalid → DISCONNECT                                        │
-  │   └─ If valid → record_verified_proof()                                  │
+  │   └─ If valid and still connected → record_verified_proof()              │
   └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -197,11 +203,11 @@ durable classification (has this peer's proof been verified? are they in the val
 
 | Check | Location | On Failure |
 |-------|----------|------------|
-| First connection (send) | behaviour.rs (`other_established == 0`) | Skip send |
 | proof_bytes set (send) | behaviour.rs | Skip send |
-| Message size (1KB max) | codec.rs | Close stream |
-| Stream read failure | behaviour.rs | Disconnect |
-| Anti-spam (duplicate) | behaviour.rs | Disconnect |
+| Message size (1KB max) | codec.rs → behaviour.rs | Disconnect (delivered as `ProofRequest::Malformed`) |
+| Read failure (framing / truncated / timeout) | codec.rs → behaviour.rs | Disconnect (delivered as `ProofRequest::Malformed`) |
+| Anti-spam (duplicate) | behaviour.rs | Ignore (already accepted this session) |
+| Peer admitted under `persistent_peers_only` | network/lib.rs | Drop |
 | Decode proof | engine/network.rs | Log + ignore |
 | PeerId matches sender | engine/network.rs | Disconnect |
 | Signature valid | engine/consensus.rs | Disconnect |
@@ -220,8 +226,8 @@ Connection-session state in `behaviour.rs`:
 Cleared when the last connection to a peer closes (`remaining_established == 0`), allowing
 fresh exchange on reconnect.
 
-Connection counting uses libp2p's built-in counters (`other_established` and
-`remaining_established`) rather than maintaining a separate map.
+Connection counting uses libp2p's built-in `remaining_established` counter
+rather than maintaining a separate map.
 
 ## Scenario Diagrams
 
@@ -274,9 +280,8 @@ Connection counting uses libp2p's built-in counters (`other_established` and
          |<------- Validator Proof (duplicate) -------|
          |                                            |
          |  [A detects duplicate in behaviour,        |
-         |   peer already in proofs_received]         |
-         |                                            |
-         |======== Disconnect (anti-spam) ============|
+         |   peer already in proofs_received,         |
+         |   ignores the extra copy]                  |
          |                                            |
 ```
 
@@ -419,7 +424,7 @@ one-directional verification (new nodes can verify old validators) during the up
 | Stream read failure | Yes | No (read error) | Disconnect (misbehavior or network error) |
 | Application codec | Yes | No (decode error) | Log + ignore, peer stays connected |
 | Invalid signature | Yes | Yes | Disconnect (forgery or signing scheme mismatch — use different protocol name or codec versions to avoid) |
-| Duplicate proof | Yes | Yes | Disconnect (anti-spam) |
+| Duplicate proof | Yes | Yes | Ignore (already accepted this session) |
 | PeerId mismatch | Yes | Yes | Disconnect (proof forgery) |
 
 ### Design Rationale
@@ -443,7 +448,8 @@ by a protocol name or codec version change to avoid this (see "When to Change Wh
 
 - The protocol is enabled when `config.enable_consensus = true`
 - Sync-only nodes do not enable the protocol
-- The proof is set once at startup and sent to every new peer on `ConnectionEstablished`
+- The proof is set once at startup and sent on every new connection (`ConnectionEstablished`)
 - The proof is a static binding; validator set membership is evaluated by the receiver
 - When the validator set changes, all peers with stored proofs are re-evaluated (`reclassify_peers`).
   Peers whose public key is no longer in the set are demoted (peer type and GossipSub score updated).
+

@@ -1,5 +1,68 @@
 # 1Money downstream changes
 
+## v0.9.0 Phase 3 reconciliation
+
+Starting fork `924ddf6503527c8831abe3bd78de361a027bd396`. Exact Circle base
+`64f68282092971d4d0d27240f274a4bb5ad1a614`. Emerald integration is tracked in
+[om-emerald#49](https://github.com/1Money-Co/om-emerald/issues/49).
+
+| Behavior | Fork provenance | v0.9.0 reconciliation and evidence |
+| --- | --- | --- |
+| Authenticated WAL checkpoints and reset | `76ef386c`, `68de0d58`, `2eb47eef` | Preserve frame and sidecar formats. Exercise torn tails, corrupt records, and repeated reset recovery. |
+| Non-mutating reads, newer signing history and replay ordering | `43c663c3`, `c03947c5`, `352e3966` | Port the worker to v0.9 inputs. Retain the newer WAL height and validate and index replay before startup effects. |
+| Worker liveness and shutdown | `78c617c8`, `8f076d0e`, `9828de16` | Keep worker probe, join and producer-before-WAL shutdown. Preserve upstream safety-halt watch and worker panic handling. |
+| Builder rollback | `9828de16`, `924ddf65` | A sync configuration failure leaves the caller-owned WAL operational. |
+| Local sync retry identity | `58214581`, `b343220f` | Use v0.9 outcomes. Scope the backoff timer and release to the originating request, with a stale replacement regression. |
+| Buffered ranges, eager restart and early status | `58214581`, `59b889b`, `6a9ce592`, `b343220f` | Use upstream periodic cached-peer requests, uncovered ranges and bounded queues. Replay the latest peer status to late subscribers and announce on connection or Sync subscription. |
+| Cross-round validity and validator proof reconnect | `4fd31aa3`, `23adbd9c` | Use upstream cross-round promotion in the proposal keeper and validator proof reconnect handling. Focused forwarding and reconnect suites pass. |
+| Proposal mode transition | `924ddf65` | Keep scheduled activation on the preparation release. Fence nonempty or interrupted pre-activation WALs under the file lock before recovery edits. |
+
+The initial Emerald qualification used `866aa5f6e4b6033392cb9db711814c4cf1aea3de`. Both release histories are ancestors.
+Reconciliation checkpoint `38345b8a` passed 1,163 workspace tests with three threads and retries disabled.
+The review added tests for early rejection of contradictory signed records, persistence of new replay choices
+before publication or restream, and the requirement for an existing authenticated WAL on scheduled homes.
+The connector keeps the caller informed when an application reply closes. An isolated Emerald rehearsal
+recovered certified blocks from v0.7 peers and left all three WAL files unchanged when refusing a
+pre-activation home. The eager restart scenario stalled when a disconnected validator retained a newer WAL
+and missed status from its waiting peers. Both restart orderings passed after restoring status replay. The
+initial pin passed 1,167 workspace tests with zero retries and 49 WAL tests with compression forced. Clippy,
+`cargo lint` and nightly formatting also passed.
+
+### WAL safety review
+
+The active height retains ownership of its recorded votes and proposals after WAL replay. A conflicting signing
+choice triggers the supervisor’s safety hang before signing a vote or extension. Live inputs buffered in consensus are
+handled after WAL replay, with ordinary validation and persistence. Retry paths use the same signing guard.
+
+The WAL actor now requires confirmation even at height zero. A valid interrupted reset ahead of the application
+inhibits signing and lets the application catch up. Finishing the reset at its confirmed target still validates the
+old data, header and intent. A pending pre-activation reset remains fenced. Scheduled migration requires the
+existing authenticated files; the fixed proposal mode is the configuration path for a fresh validator home.
+
+The safety hang closes the application connector and signals the reason through `EngineHandle::safety_hang`.
+The recovery code archives incomplete uncommitted frames. Complete invalid frames retain the fail-closed policy,
+including a zero-filled tail when it presents as an invalid complete frame. A WAL with the v0.9 signing-abstention
+record (`0x10`) requires a compatible roll-forward binary. That restriction applies to the actual active WAL.
+
+### Regression inventory after the v0.9 port
+
+- `wal_safety_hang.rs` was replaced by the engine safety and durability tests, including prevention of a live
+  signing conflict across repeated restarts. The v0.7 connector-survival assertions describe the old lifecycle.
+- `known_answers.rs` and all three deterministic ECDSA fixture files are restored. The source generator is
+  available in the v0.7 history and is unnecessary for running the known-answer tests.
+- `wal_compatibility.rs` and its byte-identical rc.3 fixtures remain in the v0.7 history. The v0.9 Rust CI runs
+  `v07_wal_replay.rs` against the authenticated post-activation WAL from the exact preparation revision.
+  The old codec rewriting and duplicate rc.3 provenance checks are intentionally omitted from the v0.9 job.
+- `consensus_request.rs` again checks the three application request errors `Closed`, `Full` and `Recv`.
+- `wal_height.rs` has been superseded by the actor tests for wrong-height and unconfirmed appends, as well as
+  the core tests for replay ordering. Circle v0.9 already returns an error on the wrong-height append path.
+- `sync_lifecycle.rs` and `sync_retry.rs` used the old sync state and timing model. The v0.9 tests exercise
+  request cancellation, stale retry ownership, the retry ticker in both modes and delayed subscriber status.
+  The old saturation-diagnostic and retry timing assertions remain in the v0.7 history.
+
+[Phase 4](https://github.com/1Money-Co/om-emerald/issues/160) tracks upstream contributions and conditional fork
+retirement. The historical v0.7 tables below preserve the original decisions and evidence.
+
 ## v0.7.0 integration checkpoint
 
 Phase 2 starts from the merged rc.3 reconciliation and preserves two distinct Circle ancestry checkpoints:
@@ -49,9 +112,10 @@ The safety-hang change is runtime-only. It must not change persisted WAL or data
 validator identity, genesis, or configuration, and it requires no data migration. Operator recovery must never
 delete, truncate, replace, or restore a stale WAL.
 
-### Phase-3 upstream and retirement inventory
+### Historical v0.8.2 proposal for Phase 3
 
-Phase 3 rebases this fork onto Circle v0.8.2 without adopting a persisted-data migration implicitly. Generic fixes
+The original plan targeted Circle v0.8.2 while preserving persisted data. The v0.9.0 reconciliation above
+supersedes this inventory. Generic fixes
 that Circle v0.8.2 does not contain will be proposed upstream. The forked implementation remains authoritative until
 a tagged Circle release contains each accepted fix and Emerald passes the same focused and rolling-upgrade gates on
 that release.
@@ -79,7 +143,6 @@ fork retirement.
 | Cancelling `EngineBuilder::build` leaks actors | Emerald awaits it; defer guard | [Emerald #48][emerald-48] |
 | Invalid synced bytes do not penalize peer | Preserve v0.7 scoring policy | [PR #3 review][pr-3] |
 | Legacy keys have no warning | Preserve compatibility; add diagnostics | [Emerald #48][emerald-48] |
-| Wrong-height append returns success | Compare with v0.8.2 before change | [PR #3 review][pr-3] |
 | Port-reservation tests have a bind race | Replace with owned listeners | [Emerald #48][emerald-48] |
 
 ### v0.7 behavior inventory

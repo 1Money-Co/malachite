@@ -3,7 +3,7 @@ use derive_where::derive_where;
 use malachitebft_core_types::*;
 
 use crate::types::{LivenessMsg, MisbehaviorEvidence, SignedConsensusMsg};
-use crate::{ConsensusMsg, Error, PeerId, Role, VoteExtensionError, WalEntry};
+use crate::{ConsensusMsg, Error, Input, PeerId, Role, ValueAdmission, VoteExtensionError};
 
 /// Provides a way to construct the appropriate [`Resume`] value to
 /// resume execution after handling an [`Effect`].
@@ -64,10 +64,18 @@ where
     /// Resume with: [`resume::Continue`]
     ScheduleTimeout(Timeout, resume::Continue),
 
-    /// Consensus is starting a new round with the given proposer
+    /// Consensus is starting a new round with the given proposer, and a snapshot of what it
+    /// would keep at the per-round cap
     ///
     /// Resume with: [`resume::Continue`]
-    StartRound(Ctx::Height, Round, Ctx::Address, Role, resume::Continue),
+    StartRound(
+        Ctx::Height,
+        Round,
+        Ctx::Address,
+        Role,
+        ValueAdmission<Ctx>,
+        resume::Continue,
+    ),
 
     /// Publish a message to peers
     ///
@@ -121,10 +129,14 @@ where
         resume::Continue,
     ),
 
-    /// Notifies the application that consensus has received a valid sync value response.
+    /// The commit certificate for a synced value response verified: hand the
+    /// raw value bytes to the host for decoding/validation.
+    ///
+    /// "verified" refers to the certificate gate, not the value's validity —
+    /// the host's verdict (Valid or Invalid) is determined afterwards.
     ///
     /// Resume with: [`resume::Continue`]
-    ValidSyncValue(
+    CertVerifiedSyncValue(
         /// The value response
         ValueResponse<Ctx>,
         /// The proposer for that value
@@ -133,11 +145,13 @@ where
         resume::Continue,
     ),
 
-    /// Notifies the engine that consensus has received an invalid sync value response.
+    /// Processing the commit certificate for a synced value response failed
+    /// (verification rejected it, or a downstream error occurred while applying
+    /// it); the engine decides whether to blame the peer or treat it as local.
     ///
     /// Resume with: [`resume::Continue`]
-    InvalidSyncValue(
-        /// The peer that sent the invalid response
+    CertRejectedSyncValue(
+        /// The peer that sent the response
         PeerId,
         /// The height for which the response was sent
         Ctx::Height,
@@ -153,7 +167,15 @@ where
     /// the value that was decided on, the height and round at which it was decided,
     /// and the aggregated signatures of the validators that committed to it.
     ///
-    /// In addition, it includes the vote extensions that were received for this height.
+    /// The accompanying [`VoteExtensions`] are those attached to the vote keeper's
+    /// precommits for the decided value **at emit time**. Under
+    /// `VoteExtensionPolicy::Required`, that set matches the committers: extensionless
+    /// precommits rebuilt from a round certificate are never stored. Late gossip during
+    /// a finalization window may enlarge the set on [`Effect::Finalize`]; Sync, no
+    /// `target_time`, and an already-overrun window keep this Decide-time snapshot.
+    ///
+    /// The application is expected to commit the decision, but advancing to the
+    /// next height happens later, in response to the [`Effect::Finalize`] effect.
     ///
     /// Resume with: [`resume::Continue`]
     Decide(
@@ -162,26 +184,16 @@ where
         resume::Continue,
     ),
 
-    /// Notifies the application that a height has been finalized.
-    ///
-    /// This message includes an extended commit certificate containing the ID of the value
-    /// that was decided on, the height and round at which it was decided, and all precommits
-    /// for the decided value received until the target duration for the height.
-    ///
-    /// Resume with: [`resume::Continue`]
-    Finalize(
-        CommitCertificate<Ctx>,
-        VoteExtensions<Ctx>,
-        MisbehaviorEvidence<Ctx>,
-        resume::Continue,
-    ),
-
     /// Sign a vote with this node's private key
+    ///
+    /// The signer may decline to sign — see [`resume::SignedVote`].
     ///
     /// Resume with: [`resume::SignedVote`]
     SignVote(Ctx::Vote, resume::SignedVote),
 
     /// Sign a proposal with this node's private key
+    ///
+    /// The signer may decline to sign — see [`resume::SignedProposal`].
     ///
     /// Resume with: [`resume::SignedProposal`]
     SignProposal(Ctx::Proposal, resume::SignedProposal),
@@ -205,6 +217,29 @@ where
         resume::CertificateValidity,
     ),
 
+    /// Verify an extended commit certificate.
+    ///
+    /// Validates both per-validator precommit signatures and any attached
+    /// vote-extension signatures against their scope, plus the 2/3+ quorum.
+    /// Used on the sync receive path so that an extension cannot be forged
+    /// onto a sync-arrived certificate.
+    ///
+    /// The handler MUST also ask the application to verify the contents of
+    /// every attached vote extension, as it does for a live precommit, and
+    /// report a refusal as [`CertificateError::InvalidVoteExtension`].
+    /// Signatures alone do not establish that the extensions say anything the
+    /// application accepts, and the certified height is decided on the strength
+    /// of this answer.
+    ///
+    /// Resume with: [`resume::CertificateValidity`]
+    VerifyExtendedCommitCertificate(
+        ExtendedCommitCertificate<Ctx>,
+        Ctx::ValidatorSet,
+        ThresholdParams,
+        VoteExtensionPolicy,
+        resume::CertificateValidity,
+    ),
+
     /// Verify a polka certificate
     ///
     /// Resume with: [`resume::CertificateValidity`]
@@ -225,11 +260,14 @@ where
         resume::CertificateValidity,
     ),
 
-    /// Append an entry to the Write-Ahead Log for crash recovery
-    /// If the WAL is not at the given height, the entry should be ignored.
+    /// Append an entry to the Write-Ahead Log for crash recovery.
+    ///
+    /// The entry carries a consensus [`Input`]; only a subset of variants is persisted by the
+    /// WAL codec — variants that must not be persisted are rejected at the codec layer with an
+    /// I/O error. If the WAL is not at the given height, the entry is ignored.
     ///
     /// Resume with: [`resume::Continue`]`
-    WalAppend(Ctx::Height, WalEntry<Ctx>, resume::Continue),
+    WalAppend(Ctx::Height, Input<Ctx>, resume::Continue),
 
     /// Allows the application to extend the pre-commit vote with arbitrary data.
     ///
@@ -239,13 +277,33 @@ where
     /// The proposer of the next block will receive all vote extensions along with the commit certificate.
     ///
     /// Only emitted if vote extensions are enabled.
-    ExtendVote(Ctx::Height, Round, ValueId<Ctx>, resume::VoteExtension),
+    ///
+    /// A host that replays the write-ahead log through the ordinary input path
+    /// must first call
+    /// [`State::record_recovered_own_precommit_extensions`][crate::State::record_recovered_own_precommit_extensions]
+    /// so this effect is not emitted for a precommit this node already signed
+    /// and logged. Resume with that stored extension if you handle replay
+    /// yourself; a second application callout can diverge from what peers
+    /// already recorded.
+    ExtendVote(
+        Ctx::Height,
+        Round,
+        ValueId<Ctx>,
+        VoteExtensionPolicy,
+        resume::VoteExtension,
+    ),
 
     /// Verify a vote extension
     ///
     /// If the vote extension is deemed invalid, the vote it was part of
-    /// will be discarded altogether.
+    /// will be discarded altogether. Extensions on a synced commit certificate
+    /// are not emitted here; they are checked by the handler of
+    /// [`Effect::VerifyExtendedCommitCertificate`], which holds all of them at
+    /// once.
     ///
+    /// The validator address identifies the validator that cast the precommit;
+    /// it is part of the cryptographic scope bound into the extension signature
+    /// so an extension cannot be replayed across validators.
     ///
     /// Only emitted if vote extensions are enabled.
     ///
@@ -254,9 +312,33 @@ where
         Ctx::Height,
         Round,
         ValueId<Ctx>,
+        Ctx::Address,
         SignedExtension<Ctx>,
         PublicKey<Ctx>,
         resume::VoteExtensionValidity,
+    ),
+
+    /// Notifies the application that a height has been finalized.
+    ///
+    /// Emitted after the finalization period for the height has elapsed (or immediately,
+    /// when no `target_time` was configured for the height). The certificate carries any
+    /// additional precommits collected during the finalization period, and the effect also
+    /// carries the misbehavior evidence accumulated since [`Effect::Decide`] was emitted.
+    ///
+    /// The accompanying [`VoteExtensions`] are rebuilt from the vote keeper at finalize
+    /// time. Late gossip precommits that upgrade an earlier extensionless store (or that
+    /// arrive for the first time) can enlarge this set relative to [`Effect::Decide`].
+    ///
+    /// In response, the application must feed
+    /// [`Input::StartHeight`][crate::input::Input::StartHeight] for the next height once it
+    /// has committed the decided value. If it cannot commit the value, it should halt.
+    ///
+    /// Resume with: [`resume::Continue`]
+    Finalize(
+        CommitCertificate<Ctx>,
+        VoteExtensions<Ctx>,
+        MisbehaviorEvidence<Ctx>,
+        resume::Continue,
     ),
 }
 
@@ -282,11 +364,15 @@ where
     /// Resume execution with the validity of the signature
     SignatureValidity(bool),
 
-    /// Resume execution with the signed vote
-    SignedVote(SignedMessage<Ctx, Ctx::Vote>),
+    /// Resume execution with the signed vote, or with `None` if the signer refused to sign it.
+    ///
+    /// A refusal is a definite answer from a healthy signer: consensus should not fail.
+    SignedVote(Option<SignedMessage<Ctx, Ctx::Vote>>),
 
-    /// Resume execution with the signed proposal
-    SignedProposal(SignedMessage<Ctx, Ctx::Proposal>),
+    /// Resume execution with the signed proposal, or `None` if the signer refused to sign it.
+    ///
+    /// A refusal is a definite answer from a healthy signer: consensus should not fail.
+    SignedProposal(Option<SignedMessage<Ctx, Ctx::Proposal>>),
 
     /// Resume with an optional vote extension.
     /// See the [`Effect::ExtendVote`] effect for more information.
@@ -330,7 +416,9 @@ pub mod resume {
     pub struct SignedVote;
 
     impl<Ctx: Context> Resumable<Ctx> for SignedVote {
-        type Value = SignedMessage<Ctx, Ctx::Vote>;
+        /// `None` means the vote is not signed: the signer declined the request, or could not
+        /// answer it. Consensus abstains either way.
+        type Value = Option<SignedMessage<Ctx, Ctx::Vote>>;
 
         fn resume_with(self, value: Self::Value) -> Resume<Ctx> {
             Resume::SignedVote(value)
@@ -341,7 +429,8 @@ pub mod resume {
     pub struct SignedProposal;
 
     impl<Ctx: Context> Resumable<Ctx> for SignedProposal {
-        type Value = SignedMessage<Ctx, Ctx::Proposal>;
+        /// `None` means the proposal is not signed, as on [`SignedVote`].
+        type Value = Option<SignedMessage<Ctx, Ctx::Proposal>>;
 
         fn resume_with(self, a: Self::Value) -> Resume<Ctx> {
             Resume::SignedProposal(a)

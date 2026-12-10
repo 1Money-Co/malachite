@@ -18,7 +18,7 @@
 
 [![Apache 2.0 Licensed][license-image]][license-link]
 ![Rust Stable][rustc-image]
-![Rust 1.82+][rustc-version]
+![Rust 1.88+][rustc-version]
 [![Quint 0.22][quint-version]][quint-repo]
 
 [![Telegram Chat][tg-badge]][tg-url]
@@ -118,7 +118,7 @@ We invite all contributors.
 
 ## Requirements
 
-- Rust v1.82+ ([rustup.rs](https://rustup.rs))
+- Rust ([rustup.rs](https://rustup.rs)). The version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
 - Quint v0.22+ ([github.com](https://github.com/informalsystems/quint))
 
 ## Acknowledgements
@@ -145,6 +145,12 @@ Licensed under the Apache License, Version 2.0 (the "License"); you may not use 
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
 
 [docs-main-image]: https://img.shields.io/badge/docs-main-blue?logo=googledocs&logoColor=white
+[build-image]: https://github.com/circlefin/malachite/actions/workflows/rust.yml/badge.svg
+[build-link]: https://github.com/circlefin/malachite/actions/workflows/rust.yml
+[quint-image]: https://github.com/circlefin/malachite/actions/workflows/quint.yml/badge.svg
+[quint-link]: https://github.com/circlefin/malachite/actions/workflows/quint.yml
+[mbt-test-image]: https://github.com/circlefin/malachite/actions/workflows/mbt.yml/badge.svg
+[mbt-test-link]: https://github.com/circlefin/malachite/actions/workflows/mbt.yml
 [docs-main-link]: https://circlefin.github.io/malachite/
 [build-image]: https://github.com/circlefin/malachite/actions/workflows/rust.yml/badge.svg
 [build-link]: https://github.com/circlefin/malachite/actions/workflows/rust.yml
@@ -157,7 +163,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 [license-image]: https://img.shields.io/badge/license-Apache_2.0-blue.svg
 [license-link]: https://github.com/informalsystems/hermes/blob/master/LICENSE
 [rustc-image]: https://img.shields.io/badge/Rust-stable-orange.svg
-[rustc-version]: https://img.shields.io/badge/Rust-1.82+-orange.svg
+[rustc-version]: https://img.shields.io/badge/Rust-1.88+-orange.svg
 [quint-version]: https://img.shields.io/badge/Quint-0.22-purple.svg
 [quint-repo]: https://github.com/informalsystems/quint
 [tg-url]: https://t.me/MalachiteEngine

@@ -15,7 +15,7 @@ use tracing::{debug, error, info};
 use malachitebft_app_channel::app::consensus::{ProposedValue, Role};
 use malachitebft_app_channel::app::streaming::{StreamContent, StreamId, StreamMessage};
 use malachitebft_app_channel::app::types::codec::Codec;
-use malachitebft_app_channel::app::types::core::{CommitCertificate, Round, Validity};
+use malachitebft_app_channel::app::types::core::{ExtendedCommitCertificate, Round, Validity};
 use malachitebft_app_channel::app::types::{LocallyProposedValue, PeerId};
 use malachitebft_test::codec::proto::ProtobufCodec;
 use malachitebft_test::middleware::Middleware;
@@ -273,12 +273,13 @@ impl State {
     pub async fn received_proposal_part(
         &mut self,
         from: PeerId,
+        published_by: Option<PeerId>,
         part: StreamMessage<ProposalPart>,
     ) -> eyre::Result<Option<ProposedValue<TestContext>>> {
         let sequence = part.sequence;
 
         // Check if we have a full proposal
-        let Some(parts) = self.streams_map.insert(from, part) else {
+        let Some(parts) = self.streams_map.insert(from, published_by, part) else {
             return Ok(None);
         };
 
@@ -354,7 +355,7 @@ impl State {
     /// Stores a value with the given certificate without updating internal state or moving to the next height.
     pub async fn store_decided(
         &mut self,
-        certificate: CommitCertificate<TestContext>,
+        certificate: ExtendedCommitCertificate<TestContext>,
     ) -> eyre::Result<()> {
         let (height, round, value_id) =
             (certificate.height, certificate.round, certificate.value_id);
@@ -382,7 +383,7 @@ impl State {
     /// and moving to the next height.
     pub async fn finalize(
         &mut self,
-        certificate: CommitCertificate<TestContext>,
+        certificate: ExtendedCommitCertificate<TestContext>,
     ) -> eyre::Result<()> {
         let (height, round, value_id) =
             (certificate.height, certificate.round, certificate.value_id);
@@ -399,32 +400,19 @@ impl State {
             ));
         };
 
-        let middleware = self.ctx.middleware();
-        debug!(%height, %round, "Middleware: {middleware:?}");
+        self.store
+            .store_decided_value(&certificate, proposal.value)
+            .await?;
 
-        match middleware.on_commit(&self.ctx, &certificate, &proposal) {
-            // Commit was successful, move to next height
-            Ok(()) => {
-                self.store
-                    .store_decided_value(&certificate, proposal.value)
-                    .await?;
+        // Prune the store, keep the last HISTORY_LENGTH decided values, remove all undecided proposals for the decided height
+        let retain_height = Height::new(height.as_u64().saturating_sub(HISTORY_LENGTH));
+        self.store.prune(height, retain_height).await?;
 
-                // Prune the store, keep the last HISTORY_LENGTH decided values, remove all undecided proposals for the decided height
-                let retain_height = Height::new(height.as_u64().saturating_sub(HISTORY_LENGTH));
-                self.store.prune(height, retain_height).await?;
+        // Move to next height
+        self.current_height = self.current_height.increment();
+        self.current_round = Round::Nil;
 
-                // Move to next height
-                self.current_height = self.current_height.increment();
-                self.current_round = Round::Nil;
-
-                Ok(())
-            }
-            // Commit failed, reset height
-            Err(e) => {
-                error!("Middleware commit failed: {e}");
-                Err(eyre!("Resetting at height {height}"))
-            }
-        }
+        Ok(())
     }
 
     pub async fn store_synced_value(

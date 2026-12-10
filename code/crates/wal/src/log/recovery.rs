@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -71,6 +72,18 @@ enum State {
     Failed,
 }
 
+/// A valid reset target that the application's durable height has yet to confirm.
+#[derive(Debug)]
+pub struct PendingResetAhead(pub u64);
+
+impl std::fmt::Display for PendingResetAhead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WAL reset is waiting for application height {}", self.0)
+    }
+}
+
+impl std::error::Error for PendingResetAhead {}
+
 /// A v1 WAL with a durable recovery boundary. All companion files live beside the WAL and belong
 /// to the same signing history. An older writer must never reopen a managed WAL.
 #[derive(Debug)]
@@ -85,7 +98,17 @@ impl RecoveryLog {
     /// accepting a checkpoint or preserving and trimming an incomplete uncommitted frame.
     pub fn open(
         path: impl AsRef<Path>,
+        validate: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::open_with_replay_floor(path, validate, None)
+    }
+
+    /// Reject a WAL that could still require an older consensus mode. The floor is checked
+    /// under the WAL lock before making any change to existing history or its sidecars.
+    pub fn open_with_replay_floor(
+        path: impl AsRef<Path>,
         mut validate: impl FnMut(&[u8]) -> io::Result<()>,
+        minimum_replay_height: Option<NonZeroU64>,
     ) -> io::Result<Self> {
         let path = path.as_ref();
         let marker_path = companion(path, ".managed");
@@ -94,8 +117,14 @@ impl RecoveryLog {
         // Acquire the original WAL's lock before inspecting the mutable checkpoint. A second
         // opener must not observe a mixture of pre- and post-flush state.
         let managed = marker.is_some() || companion(path, ".checkpoint").try_exists()?;
-        let mut file = if managed {
-            let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut file = if managed || minimum_replay_height.is_some() {
+            let file = OpenOptions::new().read(true).write(true).open(path).map_err(|error| {
+                if minimum_replay_height.is_some() && error.kind() == io::ErrorKind::NotFound {
+                    invalid("Scheduled migration requires the existing WAL, but the file is missing")
+                } else {
+                    error
+                }
+            })?;
             use advisory_lock::{AdvisoryFileLock, FileLockMode};
             AdvisoryFileLock::try_lock(&file, FileLockMode::Exclusive).map_err(|error| {
                 io::Error::other(format!("Failed to acquire WAL lock: {error}"))
@@ -108,10 +137,21 @@ impl RecoveryLog {
         let metadata = read_fixed(&companion(path, ".checkpoint"))?
             .map(Checkpoint::decode)
             .transpose()?;
+        if minimum_replay_height.is_some() && (marker.as_ref() != Some(MAGIC) || metadata.is_none())
+        {
+            return Err(invalid(
+                "Scheduled migration requires the existing authenticated WAL and both sidecars",
+            ));
+        }
         if marker.as_ref() == Some(MAGIC) && metadata.is_none() {
             return Err(invalid("Managed WAL checkpoint is missing"));
         }
         if let Some((checkpoint, Some(target))) = metadata {
+            if minimum_replay_height
+                .is_some_and(|floor| checkpoint.sequence < floor.get() || target < floor.get())
+            {
+                return Err(invalid("Interrupted WAL reset crosses the migration boundary; recover with the v0.7 preparation binary"));
+            }
             if marker.as_ref() != Some(MAGIC) {
                 return Err(invalid("WAL reset intent has no activation record"));
             }
@@ -141,6 +181,9 @@ impl RecoveryLog {
         let version = Version::try_from(read_u32_at_start(&mut file)?)
             .map_err(|_| invalid("Invalid WAL version"))?;
         let sequence = read_u64(&mut file)?;
+        if size > HEADER_SIZE && minimum_replay_height.is_some_and(|floor| sequence < floor.get()) {
+            return Err(invalid("WAL contains pre-activation signing history; recover with the v0.7 preparation binary"));
+        }
         let previous = metadata.map(|(checkpoint, _)| checkpoint);
         let committed_end = previous.map_or(size, |checkpoint| checkpoint.end);
         if committed_end > size || previous.is_some_and(|cp| cp.sequence != sequence) {
@@ -278,7 +321,7 @@ impl RecoveryLog {
             State::Ready(..) => return Ok(false),
             State::Failed => return Err(invalid("WAL is unavailable after a storage failure")),
         };
-        if target != host_sequence || target <= checkpoint.sequence {
+        if host_sequence > target || target <= checkpoint.sequence {
             return Err(invalid(
                 "Interrupted WAL reset does not match a confirmed forward height",
             ));
@@ -314,6 +357,12 @@ impl RecoveryLog {
             if finish_digest(&digest) != checkpoint.digest {
                 return Err(invalid("Old committed WAL mismatch during reset recovery"));
             }
+        }
+        if host_sequence < target {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                PendingResetAhead(target),
+            ));
         }
         self.state = State::Failed;
         self.finish_reset(checkpoint, target)?;
@@ -507,7 +556,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interrupted_forward_reset_waits_for_host_across_disk_boundaries() -> io::Result<()> {
+    fn phase3_managed_reset_recovers_twice() -> io::Result<()> {
         for (shorten, sequence_bytes) in [(false, 0), (true, 0), (true, 4), (true, 8), (false, 8)] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("consensus.wal");
@@ -528,11 +577,26 @@ mod tests {
             drop(wal);
 
             let before = fs::read(&path)?;
+            let checkpoint = fs::read(companion(&path, ".checkpoint"))?;
+            let marker = fs::read(companion(&path, ".managed"))?;
+            for _ in 0..2 {
+                let mut reopened = RecoveryLog::open(&path, |_| Ok(()))?;
+                assert!(reopened.iter().is_err());
+                assert!(reopened.append(b"new signing choice").is_err());
+                let error = reopened.confirm_pending_reset(7).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<PendingResetAhead>())
+                        .map(|e| e.0),
+                    Some(target)
+                );
+                assert_eq!(fs::read(&path)?, before);
+                assert_eq!(fs::read(companion(&path, ".checkpoint"))?, checkpoint);
+                assert_eq!(fs::read(companion(&path, ".managed"))?, marker);
+            }
             let mut reopened = RecoveryLog::open(&path, |_| Ok(()))?;
-            assert!(reopened.iter().is_err());
-            assert!(reopened.append(b"new signing choice").is_err());
-            assert!(reopened.confirm_pending_reset(7).is_err());
-            assert_eq!(fs::read(&path)?, before);
             assert!(reopened.confirm_pending_reset(target)?);
             assert_eq!(reopened.sequence(), target);
             assert_eq!(reopened.iter()?.count(), 0);
@@ -583,6 +647,8 @@ mod tests {
         let original = fs::read(&path)?;
         save_checkpoint(&path, old, Some(8))?;
         let mut reopened = RecoveryLog::open(&path, |_| Ok(()))?;
+        let error = reopened.confirm_pending_reset(7).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(reopened.confirm_pending_reset(8).is_err());
         assert_eq!(fs::read(&path)?, original);
         Ok(())

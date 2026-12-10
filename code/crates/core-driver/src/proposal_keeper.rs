@@ -5,24 +5,27 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use derive_where::derive_where;
-use thiserror::Error;
 
 use malachitebft_core_types::{
     Context, DoubleProposal, Proposal, Round, SignedProposal, Validity, Value, ValueId,
 };
+pub use malachitebft_core_votekeeper::evidence::MAX_EVIDENCE_PER_VALIDATOR;
 use tracing::{error, warn};
 
-/// Errors can that be yielded when recording a proposal.
-#[derive_where(Debug)]
-#[derive(Error)]
-pub enum RecordProposalError<Ctx>
-where
-    Ctx: Context,
-{
-    /// Attempted to record a conflicting proposal.
-    #[error("Conflicting proposal: existing: {existing}, conflicting: {conflicting}")]
-    ConflictingProposal {
-        /// The proposal already recorded for the same value.
+/// Outcome of storing a proposal in a [`PerRound`] / [`ProposalKeeper`].
+///
+/// Equivocation is surfaced to the caller rather than recorded by the keeper, matching the
+/// convention of the full-proposal keeper in the consensus layer. The caller records the pair
+/// via [`ProposalKeeper::record_evidence`].
+#[must_use]
+#[derive_where(Clone, Debug)]
+pub enum StoreProposalResult<Ctx: Context> {
+    /// The proposal was stored, or a duplicate proposal message was ignored.
+    Stored,
+    /// A different proposal from the same validator is already stored for this round, so the
+    /// proposer has equivocated. Both proposals are returned so the caller can record evidence.
+    Equivocation {
+        /// The proposal already stored for this round.
         existing: SignedProposal<Ctx>,
         /// The conflicting proposal, from the same validator.
         conflicting: SignedProposal<Ctx>,
@@ -69,17 +72,18 @@ where
     /// If a proposal comes from a different validator than the first,
     /// this is considered a calling code bug and the function will panic.
     ///
-    /// - Stores each unique proposal once.
-    /// - Returns an error if equivocation is detected from the **same** validator.
+    /// - Stores each unique proposal message once.
+    /// - Returns [`StoreProposalResult::Equivocation`] if equivocation is detected from the
+    ///   **same** validator.
     /// - Panics if proposals come from **different validators**.
     pub fn add(
         &mut self,
         proposal: SignedProposal<Ctx>,
         validity: Validity,
-    ) -> Result<(), RecordProposalError<Ctx>> {
-        // Early return for exact duplicates
-        if self.contains_exact(&proposal, validity) {
-            return Ok(());
+    ) -> StoreProposalResult<Ctx> {
+        // Signatures are not part of proposal identity.
+        if self.contains_message_with_validity(&proposal, validity) {
+            return StoreProposalResult::Stored;
         }
 
         // Ensure all proposals come from the same validator
@@ -99,10 +103,14 @@ where
         self.check_equivocation(proposal)
     }
 
-    fn contains_exact(&self, proposal: &SignedProposal<Ctx>, validity: Validity) -> bool {
+    fn contains_message_with_validity(
+        &self,
+        proposal: &SignedProposal<Ctx>,
+        validity: Validity,
+    ) -> bool {
         self.proposals
             .iter()
-            .any(|(p, v)| p == proposal && *v == validity)
+            .any(|(p, v)| p.message == proposal.message && *v == validity)
     }
 
     fn verify_same_validator(&self, proposal: &SignedProposal<Ctx>) {
@@ -121,7 +129,7 @@ where
     fn proposal_validity_mut(&mut self, proposal: &SignedProposal<Ctx>) -> Option<&mut Validity> {
         self.proposals
             .iter_mut()
-            .find(|(p, _)| p == proposal)
+            .find(|(p, _)| p.message == proposal.message)
             .map(|(_, v)| v)
     }
 
@@ -153,22 +161,19 @@ where
         }
     }
 
-    fn check_equivocation(
-        &self,
-        proposal: SignedProposal<Ctx>,
-    ) -> Result<(), RecordProposalError<Ctx>> {
+    fn check_equivocation(&self, proposal: SignedProposal<Ctx>) -> StoreProposalResult<Ctx> {
         if self.proposals.len() > 1 {
             let existing = self
                 .get_first_proposal()
                 .expect("at least one proposal should exist")
                 .clone();
 
-            Err(RecordProposalError::ConflictingProposal {
+            StoreProposalResult::Equivocation {
                 existing,
                 conflicting: proposal,
-            })
+            }
         } else {
-            Ok(())
+            StoreProposalResult::Stored
         }
     }
 }
@@ -232,25 +237,53 @@ where
         core::mem::take(&mut self.evidence)
     }
 
-    /// Store a proposal, checking for conflicts and storing evidence of equivocation if necessary.
-    pub fn store_proposal(&mut self, proposal: SignedProposal<Ctx>, validity: Validity) {
-        let per_round = self.per_round.entry(proposal.round()).or_default();
+    /// Store a proposal, returning whether it revealed an equivocation.
+    ///
+    /// On [`StoreProposalResult::Equivocation`] the caller records the surfaced pair via
+    /// [`record_evidence`](Self::record_evidence).
+    pub fn store_proposal(
+        &mut self,
+        proposal: SignedProposal<Ctx>,
+        validity: Validity,
+    ) -> StoreProposalResult<Ctx> {
+        self.per_round
+            .entry(proposal.round())
+            .or_default()
+            .add(proposal, validity)
+    }
 
-        match per_round.add(proposal, validity) {
-            Ok(()) => (),
+    /// Record a pair of equivocating proposals directly in the evidence map.
+    ///
+    /// Callers record evidence here after [`store_proposal`](Self::store_proposal) returns a
+    /// [`StoreProposalResult::Equivocation`], or when an upstream layer detects equivocation for
+    /// two proposals that share a value id but differ in another field (such as `pol_round`) and
+    /// filters the conflicting one before it reaches the per-round store.
+    /// [`EvidenceMap::add`] deduplicates and caps evidence per validator.
+    ///
+    /// Returns `true` when the pair was retained, or `false` when it was already present or the
+    /// per-validator cap was reached.
+    pub fn record_evidence(
+        &mut self,
+        existing: SignedProposal<Ctx>,
+        conflicting: SignedProposal<Ctx>,
+    ) -> bool {
+        let height = conflicting.message.height();
+        let round = conflicting.message.round();
+        let proposer = conflicting.message.validator_address().clone();
+        let value_id = conflicting.message.value().id();
+        let retained = self.evidence.add(existing, conflicting);
 
-            Err(RecordProposalError::ConflictingProposal {
-                existing,
-                conflicting,
-            }) => {
-                // This is an equivocating proposal
-                warn!(
-                    "Received equivocating proposal {:?}, existing {:?}",
-                    conflicting, existing
-                );
-                self.evidence.add(existing, conflicting);
-            }
+        if retained {
+            warn!(
+                height = %height,
+                round = %round,
+                proposer = %proposer,
+                value_id = %value_id,
+                "Received equivocating proposal"
+            );
         }
+
+        retained
     }
 }
 
@@ -282,32 +315,49 @@ where
         self.map.get(address)
     }
 
-    /// Add evidence of equivocating proposals, ie. two proposals submitted by the same validator,
-    /// but with different values but for the same height and round.
-    /// If evidence for the same pair of proposals already exists, it will not be added again.
+    /// Add evidence of equivocating proposals, ie. two proposals submitted by the same validator
+    /// for the same height and round that differ in any field — a different value, or the same
+    /// value with a different `pol_round`, for example.
+    /// If evidence for the same pair of proposal messages already exists, it will not be added
+    /// again. Once a validator has [`MAX_EVIDENCE_PER_VALIDATOR`] recorded pairs, further pairs
+    /// from that validator are dropped.
+    ///
+    /// Returns `true` when the pair was retained, or `false` when it was already present or the
+    /// per-validator cap was reached.
     ///
     /// # Precondition
     /// - Both proposals must be from the same validator (debug-asserted).
-    pub fn add(&mut self, existing: SignedProposal<Ctx>, conflicting: SignedProposal<Ctx>) {
+    pub fn add(&mut self, existing: SignedProposal<Ctx>, conflicting: SignedProposal<Ctx>) -> bool {
         debug_assert_eq!(
             existing.validator_address(),
             conflicting.validator_address()
         );
 
         if let Some(evidence) = self.map.get_mut(conflicting.validator_address()) {
-            // Check if this evidence already exists (in either order)
+            // Check if this proposal-message pair already exists in either order.
             let already_exists = evidence.iter().any(|(e, c)| {
-                (e == &existing && c == &conflicting) || (e == &conflicting && c == &existing)
+                (e.message == existing.message && c.message == conflicting.message)
+                    || (e.message == conflicting.message && c.message == existing.message)
             });
-            if !already_exists {
-                evidence.push((existing, conflicting));
+
+            if already_exists || evidence.len() >= MAX_EVIDENCE_PER_VALIDATOR {
+                return false;
             }
+
+            evidence.push((existing, conflicting));
         } else {
             self.map.insert(
                 conflicting.validator_address().clone(),
                 vec![(existing, conflicting)],
             );
         }
+
+        true
+    }
+
+    /// Return the number of addresses with recorded proposal equivocations.
+    pub fn len(&self) -> usize {
+        self.map.len()
     }
 
     /// Iterate over all addresses with recorded proposal equivocations.
@@ -317,3 +367,31 @@ where
         self.map.iter()
     }
 }
+
+impl<'a, Ctx> IntoIterator for &'a EvidenceMap<Ctx>
+where
+    Ctx: Context,
+{
+    type Item = (&'a Ctx::Address, &'a Vec<DoubleProposal<Ctx>>);
+    type IntoIter = alloc::collections::btree_map::Iter<'a, Ctx::Address, Vec<DoubleProposal<Ctx>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl<Ctx> IntoIterator for EvidenceMap<Ctx>
+where
+    Ctx: Context,
+{
+    type Item = (Ctx::Address, Vec<DoubleProposal<Ctx>>);
+    type IntoIter = alloc::collections::btree_map::IntoIter<Ctx::Address, Vec<DoubleProposal<Ctx>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.into_iter()
+    }
+}
+
+#[cfg(test)]
+#[path = "proposal_keeper_tests.rs"]
+mod proposal_keeper_tests;

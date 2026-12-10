@@ -31,12 +31,15 @@ use alloc::vec::Vec;
 
 use malachitebft_core_state_machine::input::Input as RoundInput;
 use malachitebft_core_state_machine::state::Step;
-use malachitebft_core_types::{CommitCertificate, PolkaCertificate, SignedProposal};
-use malachitebft_core_types::{Context, Proposal, Round, Validity, Value, ValueId, VoteType};
+use malachitebft_core_types::{
+    Context, ExtendedCommitCertificate, NilOrVal, PolkaCertificate, Proposal, Round,
+    SignedProposal, SignedVote, Validity, Value, ValueId, Vote, VoteType,
+};
 use malachitebft_core_votekeeper::keeper::Output as VKOutput;
 use malachitebft_core_votekeeper::keeper::VoteKeeper;
 use malachitebft_core_votekeeper::Threshold;
 
+use crate::proposal_keeper::StoreProposalResult;
 use crate::Driver;
 
 impl<Ctx> Driver<Ctx>
@@ -65,8 +68,9 @@ where
     ///       return `RoundInput::InvalidProposalAndPolkaPrevious`.
     ///    c. For other steps or if there is no prior-round POL, return `None`.
     ///
-    /// 3. If a quorum of precommit votes is met for the proposal's value,
-    ///    return `RoundInput::ProposalAndPrecommitValue` including the proposal.
+    /// 3. If a quorum of precommit votes is met for the proposal's value, or a
+    ///    commit certificate is stored for it, return
+    ///    `RoundInput::ProposalAndPrecommitValue` including the proposal.
     ///
     /// 4. If the proposal is for a different round than the current one, return `None`.
     ///
@@ -91,19 +95,14 @@ where
             return None;
         }
 
-        // Check if there is a polka certificate matching the proposal's value and pol_round
-        let polka_certificate_for_previous =
-            self.polka_certificate(proposal.pol_round(), &proposal.value().id());
-
-        // Determine if there is a polka for a previous round, either from the vote keeper or from the polka certificate
+        // Determine if there is a polka for a previous round from the vote keeper
         let polka_previous = proposal.pol_round().is_defined()
             && proposal.pol_round() < self.round_state.round
-            && (polka_certificate_for_previous.is_some()
-                || self.vote_keeper.is_threshold_met(
-                    &proposal.pol_round(),
-                    VoteType::Prevote,
-                    Threshold::Value(proposal.value().id()),
-                ));
+            && self.vote_keeper.is_threshold_met(
+                &proposal.pol_round(),
+                VoteType::Prevote,
+                Threshold::Value(proposal.value().id()),
+            );
 
         // Handle invalid proposal
         if !validity.is_valid() {
@@ -122,21 +121,20 @@ where
             }
         }
 
-        // We have a valid proposal. Check if there is already a certificate for it.
+        // We have a valid proposal. Decide it if we have a precommit quorum or a
+        // stored commit certificate for it. The certificate is checked separately
+        // because a synced commit certificate is not rebuilt from tallied votes.
         // L49
         if self.round_state.decision.is_none()
-            && self
+            && (self
+                .vote_keeper
                 .commit_certificate(proposal.round(), &proposal.value().id())
                 .is_some()
-        {
-            return Some(RoundInput::ProposalAndPrecommitValue(proposal));
-        }
-
-        if self.vote_keeper.is_threshold_met(
-            &proposal.round(),
-            VoteType::Precommit,
-            Threshold::Value(proposal.value().id()),
-        ) && self.round_state.decision.is_none()
+                || self.vote_keeper.is_threshold_met(
+                    &proposal.round(),
+                    VoteType::Precommit,
+                    Threshold::Value(proposal.value().id()),
+                ))
         {
             return Some(RoundInput::ProposalAndPrecommitValue(proposal));
         }
@@ -148,17 +146,12 @@ where
             return None;
         }
 
-        // Check if there is a polka certificate matching the proposal's round and value
-        let polka_certificate_for_current =
-            self.polka_certificate(proposal.round(), &proposal.value().id());
-
-        // Determine if there is a polka for the current round, either from the vote keeper or from the polka certificate
-        let polka_for_current = polka_certificate_for_current.is_some()
-            || self.vote_keeper.is_threshold_met(
-                &proposal.round(),
-                VoteType::Prevote,
-                Threshold::Value(proposal.value().id()),
-            );
+        // Determine if there is a polka for the current round from the vote keeper
+        let polka_for_current = self.vote_keeper.is_threshold_met(
+            &proposal.round(),
+            VoteType::Prevote,
+            Threshold::Value(proposal.value().id()),
+        );
 
         let polka_current = polka_for_current && self.round_state.step >= Step::Prevote;
 
@@ -194,16 +187,73 @@ where
 
         let proposal = signed_proposal.message.clone();
 
-        // Store the proposal and its validity
-        self.proposal_keeper
-            .store_proposal(signed_proposal, validity);
+        // Store the proposal and its validity, recording evidence if it reveals an equivocation.
+        if let StoreProposalResult::Equivocation {
+            existing,
+            conflicting,
+        } = self
+            .proposal_keeper
+            .store_proposal(signed_proposal, validity)
+        {
+            self.proposal_keeper.record_evidence(existing, conflicting);
+        }
 
         self.multiplex_proposal(proposal, validity)
     }
 
+    /// Feed each precommit in the extended commit certificate to the vote keeper.
+    ///
+    /// A certificate carries a supermajority decision, so each certified vote replaces
+    /// any potential conflicting precommit vote stored in the vote keeper, while also
+    /// recording an equivocation evidence if a conflicting stored precommit is found.
+    ///
+    /// The threshold output is intentionally discarded: the caller produces its
+    /// own `RoundInput` for the state machine, and the vote keeper's per-round
+    /// `emitted_outputs` set deduplicates repeated outputs if the same threshold
+    /// is reached again via network votes.
+    fn apply_commit_certificate_votes(&mut self, certificate: &ExtendedCommitCertificate<Ctx>) {
+        let this_round = self.round_state.round;
+        for commit_signature in &certificate.commit_signatures {
+            let vote = self.ctx.new_precommit(
+                certificate.height,
+                certificate.round,
+                NilOrVal::Val(certificate.value_id.clone()),
+                commit_signature.address.clone(),
+            );
+            let vote = if let Some(extension) = commit_signature.extension.clone() {
+                vote.extend(extension)
+            } else {
+                vote
+            };
+            let signed_vote = SignedVote::new(vote, commit_signature.signature.clone());
+            let _ = self
+                .vote_keeper
+                .apply_vote_from_certificate(signed_vote, this_round);
+        }
+    }
+
+    /// Feed each prevote in the polka certificate to the vote keeper.
+    ///
+    /// A certificate carries a supermajority validation, so each certified vote replaces
+    /// any potential conflicting prevote stored in the vote keeper, while also recording
+    /// an equivocation evidence if a conflicting stored prevote is found.
+    ///
+    /// The threshold output is intentionally discarded: the caller produces its
+    /// own `RoundInput` for the state machine, and the vote keeper's per-round
+    /// `emitted_outputs` set deduplicates repeated outputs if the same threshold
+    /// is reached again via network votes.
+    fn apply_polka_certificate_votes(&mut self, certificate: &PolkaCertificate<Ctx>) {
+        let this_round = self.round_state.round;
+        for signed_vote in certificate.votes(&self.ctx) {
+            let _ = self
+                .vote_keeper
+                .apply_vote_from_certificate(signed_vote, this_round);
+        }
+    }
+
     pub(crate) fn store_and_multiplex_commit_certificate(
         &mut self,
-        certificate: CommitCertificate<Ctx>,
+        certificate: ExtendedCommitCertificate<Ctx>,
     ) -> RoundInput<Ctx> {
         // Should only receive proposals for our height.
         assert_eq!(self.height(), certificate.height);
@@ -211,8 +261,10 @@ where
         let certificate_round = certificate.round;
         let certificate_value_id = certificate.value_id.clone();
 
+        self.apply_commit_certificate_votes(&certificate);
+
         // Store the certificate
-        self.commit_certificates.push(certificate);
+        self.vote_keeper.store_commit_certificate(certificate);
 
         // Check for associated Proposal: if found and valid, decide it
         if let Some((signed_proposal, validity)) =
@@ -222,6 +274,7 @@ where
                 return RoundInput::ProposalAndPrecommitValue(signed_proposal.message.clone());
             }
         }
+
         // Proposal not received or deemed invalid
         if certificate_round > self.round() {
             RoundInput::SkipRound(certificate_round)
@@ -231,11 +284,15 @@ where
     }
 
     /// Store the polka certificate and multiplex the proposal.
-    /// Returns the round and the input to the round state machine.
-    /// The round is:
-    /// - the round of the Proposal with a pol_round matching the certificate's round (L28), or
-    /// - the matching proposal is at the same round (L36), or
-    /// - the round of the certificate if there is no matching proposal (L44)
+    /// Returns the round and the input to the round state machine, based on our proposal in the
+    /// current round for the certificate's value:
+    /// - its pol_round is the certificate's round: `ProposalAndPolkaPrevious` if it is valid,
+    ///   `InvalidProposalAndPolkaPrevious` if not, at the proposal's round (L28, L32)
+    /// - it is valid and at the certificate's round: `ProposalAndPolkaCurrent` (L36)
+    /// - it is invalid and at the certificate's round, or there is no such proposal:
+    ///   `PolkaAny` (L34)
+    ///
+    /// A certificate from a future round gives `SkipRound`. Any other case gives `None`.
     pub(crate) fn store_and_multiplex_polka_certificate(
         &mut self,
         certificate: PolkaCertificate<Ctx>,
@@ -246,11 +303,14 @@ where
         let certificate_round = certificate.round;
         let certificate_value_id = certificate.value_id.clone();
 
-        // Only add if an identical certificate isn't already present
-        if !self.polka_certificates.iter().any(|existing| {
-            existing.round == certificate.round && existing.value_id == certificate.value_id
-        }) {
-            self.polka_certificates.push(certificate);
+        // Applying the certificate's votes records the polka in the vote keeper,
+        // which builds and stores the polka certificate.
+        self.apply_polka_certificate_votes(&certificate);
+
+        // Future-round polka certificates trigger SkipRound; the proposal-matching
+        // paths below only apply to the current or a past round.
+        if certificate_round > self.round() {
+            return Some((certificate_round, RoundInput::SkipRound(certificate_round)));
         }
 
         let Some((signed_proposal, validity)) = self
@@ -281,6 +341,9 @@ where
                     proposal.round(),
                     RoundInput::InvalidProposalAndPolkaPrevious(proposal.clone()),
                 ))
+            } else if proposal.round() == certificate_round {
+                // L34
+                Some((certificate_round, RoundInput::PolkaAny))
             } else {
                 None
             }
@@ -377,17 +440,11 @@ where
                     }
                 }
 
-                Step::Prevote
-                    if has_polka_value(&self.vote_keeper, round, proposal)
-                        || self
-                            .polka_certificate(round, &proposal.value().id())
-                            .is_some() =>
-                {
-                    result.push(self.multiplex_vote_threshold(
+                Step::Prevote if has_polka_value(&self.vote_keeper, round, proposal) => result
+                    .push(self.multiplex_vote_threshold(
                         VKOutput::PolkaValue(proposal.value().id()),
                         round,
-                    ))
-                }
+                    )),
 
                 _ => {}
             }
@@ -396,6 +453,7 @@ where
         for threshold in find_non_value_threshold(&self.vote_keeper, round) {
             result.push(self.multiplex_vote_threshold(threshold, round))
         }
+
         result
     }
 }

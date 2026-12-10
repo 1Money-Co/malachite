@@ -1,13 +1,16 @@
 use std::time::Duration;
 
+use bytes::Bytes;
 use eyre::eyre;
 use tokio::time::sleep;
 use tracing::{debug, error, info};
 
-use malachitebft_app_channel::app::engine::host::{HeightParams, Next};
+use malachitebft_app_channel::app::engine::host::{HeightParams, SyncedValueOutcome};
 use malachitebft_app_channel::app::streaming::StreamContent;
 use malachitebft_app_channel::app::types::core::utils::height::HeightRangeExt;
-use malachitebft_app_channel::app::types::core::{Round, Validity};
+use malachitebft_app_channel::app::types::core::{
+    ExtendedCommitCertificate, Round, Validity, VoteExtensionPolicy,
+};
 use malachitebft_app_channel::app::types::sync::RawDecidedValue;
 use malachitebft_app_channel::app::types::ProposedValue;
 use malachitebft_app_channel::{AppMsg, Channels, NetworkMsg};
@@ -56,6 +59,21 @@ fn reload_log_level(_height: Height, round: Round) {
     }
 }
 
+fn height_params(state: &State, height: Height) -> HeightParams<TestContext> {
+    let vote_extension_policy = if state.config.test.vote_extensions.enabled {
+        VoteExtensionPolicy::Required
+    } else {
+        VoteExtensionPolicy::Disabled
+    };
+
+    HeightParams::new(
+        state.get_validator_set(height),
+        state.get_timeouts(height),
+        state.config.test.target_time,
+    )
+    .with_vote_extension_policy(vote_extension_policy)
+}
+
 pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyre::Result<()> {
     // If the MALACHITE_MONITOR_STATE env var is set, start monitoring the consensus state
     if std::env::var("MALACHITE_MONITOR_STATE").is_ok() {
@@ -80,11 +98,7 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
 
                 // We can simply respond by telling the engine to start consensus
                 // at the next height, and provide it with the appropriate validator set
-                let params = HeightParams::new(
-                    state.get_validator_set(start_height),
-                    state.get_timeouts(start_height),
-                    state.config.test.target_time,
-                );
+                let params = height_params(state, start_height);
 
                 if reply.send((start_height, params)).is_err() {
                     error!("Failed to send ConsensusReady reply");
@@ -101,6 +115,14 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                 reply_value,
             } => {
                 info!(%height, %round, %proposer, ?role, "Started round");
+
+                // Consensus publishes the round's snapshot before it sends `StartedRound`, so it
+                // covers this height, unless consensus is not running yet and admits every value.
+                let published = channels.value_admission.snapshot().height();
+                assert!(
+                    published.is_none() || published == Some(height),
+                    "published value admission covers {published:?}, round started at {height}"
+                );
 
                 reload_log_level(height, round);
 
@@ -258,7 +280,12 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
             // To this end, we store each part that we receive and assemble the full value once we
             // have all its constituent parts. Then we send that value back to consensus for it to
             // consider and vote for or against it (ie. vote `nil`), depending on its validity.
-            AppMsg::ReceivedProposalPart { from, part, reply } => {
+            AppMsg::ReceivedProposalPart {
+                from,
+                published_by,
+                part,
+                reply,
+            } => {
                 let part_type = match &part.content {
                     StreamContent::Data(part) => part.get_type(),
                     StreamContent::Fin => "end of stream",
@@ -266,7 +293,9 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
 
                 debug!(%from, %part.sequence, part.type = %part_type, "Received proposal part");
 
-                let proposed_value = state.received_proposal_part(from, part).await?;
+                let proposed_value = state
+                    .received_proposal_part(from, published_by, part)
+                    .await?;
 
                 if reply.send(proposed_value).is_err() {
                     error!("Failed to send ReceivedProposalPart reply");
@@ -280,7 +309,7 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
             // ie. the precommits together with their (aggregated) signatures.
             AppMsg::Decided {
                 certificate,
-                extensions: _,
+                extensions,
                 reply,
             } => {
                 assert!(!certificate.commit_signatures.is_empty());
@@ -304,7 +333,12 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                         "Middleware: skipping early decision commit"
                     );
                 } else {
-                    // Commit the decision now so Sync can see it
+                    // Commit the decision now so Sync can see it (with extensions).
+                    let certificate =
+                        ExtendedCommitCertificate::from_commit_certificate_and_extensions(
+                            certificate,
+                            extensions,
+                        );
                     if let Err(e) = state.store_decided(certificate).await {
                         error!("Failed to store decided value: {e}");
                     }
@@ -317,7 +351,7 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
 
             AppMsg::Finalized {
                 certificate,
-                extensions: _,
+                extensions,
                 evidence: _,
                 reply,
             } => {
@@ -331,41 +365,21 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                 assert!(!certificate.commit_signatures.is_empty());
 
                 // When that happens, we store the decided value in our store
-                match state.finalize(certificate).await {
-                    Ok(_) => {
-                        // And then we instruct consensus to start the next height
-                        // NOTE: `current_height` has already been incremented in `finalize()`
-                        let params = HeightParams::new(
-                            state.get_validator_set(state.current_height),
-                            state.get_timeouts(state.current_height),
-                            state.config.test.target_time,
-                        );
+                let certificate = ExtendedCommitCertificate::from_commit_certificate_and_extensions(
+                    certificate,
+                    extensions,
+                );
+                if let Err(e) = state.finalize(certificate).await {
+                    error!("Finalize failed at height {}: {e}", state.current_height);
+                    return Err(e);
+                }
 
-                        if reply
-                            .send(Next::Start(state.current_height, params))
-                            .is_err()
-                        {
-                            error!("Failed to send StartHeight reply");
-                        }
-                    }
-                    Err(e) => {
-                        // Commit failed, restart the height
-                        error!("Commit failed: {e}");
-                        error!("Restarting height {}", state.current_height);
+                // And then we instruct consensus to start the next height
+                // NOTE: `current_height` has already been incremented in `finalize()`
+                let params = height_params(state, state.current_height);
 
-                        let params = HeightParams::new(
-                            state.get_validator_set(state.current_height),
-                            state.get_timeouts(state.current_height),
-                            state.config.test.target_time,
-                        );
-
-                        if reply
-                            .send(Next::Restart(state.current_height, params))
-                            .is_err()
-                        {
-                            error!("Failed to send RestartHeight reply");
-                        }
-                    }
+                if reply.send(params).is_err() {
+                    error!("Failed to send StartHeight reply");
                 }
 
                 if state.config.test.target_time.is_none() {
@@ -384,42 +398,82 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                 round,
                 proposer,
                 value_bytes,
+                certificate_value_id,
                 reply,
             } => {
                 info!(%height, %round, "Processing synced value");
 
-                let should_fail = state
-                    .middleware
-                    .as_ref()
+                let middleware = state.middleware.as_ref();
+                let fail_processing = middleware
+                    .is_some_and(|m| m.fail_synced_value_processing(&state.ctx, height, round));
+                let fail_decode = middleware
                     .is_some_and(|m| m.fail_synced_value_decode(&state.ctx, height, round));
+                let value_bytes = middleware
+                    .and_then(|m| m.replace_synced_value_bytes(&state.ctx, height, round))
+                    .unwrap_or(value_bytes);
 
-                let decoded = if should_fail {
-                    None
+                let outcome = if fail_processing {
+                    // Simulate a local/transient processing failure (e.g. the
+                    // execution layer being temporarily unavailable). The peer
+                    // is not at fault, so report a `LocalTransientError` — the
+                    // sync layer re-requests without penalizing or excluding it.
+                    error!(%height, %round, "Transient failure while processing synced value");
+                    SyncedValueOutcome::LocalTransientError
                 } else {
-                    decode_value(value_bytes)
-                };
-
-                if let Some(value) = decoded {
-                    let proposal = ProposedValue {
-                        height,
-                        round,
-                        valid_round: Round::Nil,
-                        proposer,
-                        value,
-                        validity: Validity::Valid,
+                    // A forced (`fail_decode`) or genuine decode failure yields
+                    // no value: undecodable bytes are a peer-attributable fault.
+                    let decoded = if fail_decode {
+                        None
+                    } else {
+                        decode_value(value_bytes)
                     };
 
-                    // TODO: We plan to add some validation here in the future.
-                    state.store_synced_value(proposal.clone()).await?;
+                    if let Some(value) = decoded {
+                        let value_id = value.id();
 
-                    if reply.send(Some(proposal)).is_err() {
-                        error!("Failed to send ProcessSyncedValue reply");
+                        if value_id == certificate_value_id {
+                            let proposal = ProposedValue {
+                                height,
+                                round,
+                                valid_round: Round::Nil,
+                                proposer,
+                                value,
+                                validity: Validity::Valid,
+                            };
+
+                            let reply_round = middleware.map_or(round, |m| {
+                                m.synced_value_reply_round(&state.ctx, height, round)
+                            });
+
+                            // TODO: We plan to add some validation here in the future.
+                            state.store_synced_value(proposal.clone()).await?;
+
+                            SyncedValueOutcome::Verdict(ProposedValue {
+                                round: reply_round,
+                                ..proposal
+                            })
+                        } else {
+                            // The bytes decode to a value the certificate does not
+                            // cover, so the peer that served them is at fault.
+                            error!(
+                                %height, %round, %value_id, %certificate_value_id,
+                                "Synced value is not the value covered by the commit certificate"
+                            );
+
+                            if let Some(middleware) = middleware {
+                                middleware.on_synced_value_id_mismatch(&state.ctx, height, round);
+                            }
+
+                            SyncedValueOutcome::PeerFault
+                        }
+                    } else {
+                        error!(%height, %round, "Failed to decode synced value");
+                        SyncedValueOutcome::PeerFault
                     }
-                } else {
-                    error!(%height, %round, "Failed to decode synced value");
-                    if reply.send(None).is_err() {
-                        error!("Failed to send ProcessSyncedValue reply");
-                    }
+                };
+
+                if reply.send(outcome).is_err() {
+                    error!("Failed to send ProcessSyncedValue reply");
                 }
             }
 
@@ -516,15 +570,42 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                 }
             }
 
-            AppMsg::ExtendVote { reply, .. } => {
-                if reply.send(None).is_err() {
+            AppMsg::ExtendVote {
+                height,
+                round,
+                reply,
+                ..
+            } => {
+                // Deterministic payload so integration tests can assert the
+                // extension travelled through consensus and sync.
+                let size = state.config.test.vote_extensions.size.as_u64() as usize;
+                let mut payload = format!("ext h={} r={}", height, round).into_bytes();
+                if payload.len() < size {
+                    payload.resize(size, 0u8);
+                } else {
+                    payload.truncate(size);
+                }
+                let extension = Some(Bytes::from(payload));
+
+                if reply.send(extension).is_err() {
                     error!("Failed to send ExtendVote reply");
                 }
             }
 
-            AppMsg::VerifyVoteExtension { reply, .. } => {
-                if reply.send(Ok(())).is_err() {
-                    error!("Failed to send VerifyVoteExtension reply");
+            AppMsg::VerifyVoteExtensions {
+                extensions, reply, ..
+            } => {
+                if let Some(middleware) = state.middleware.as_ref() {
+                    middleware.on_verify_vote_extensions(&state.ctx, extensions.len());
+                }
+
+                let results = extensions
+                    .iter()
+                    .map(|(address, _)| (*address, Ok(())))
+                    .collect();
+
+                if reply.send(results).is_err() {
+                    error!("Failed to send VerifyVoteExtensions reply");
                 }
             }
         }

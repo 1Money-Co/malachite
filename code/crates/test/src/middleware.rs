@@ -1,16 +1,12 @@
 use core::fmt;
 
-use malachitebft_core_consensus::{LocallyProposedValue, ProposedValue};
+use bytes::Bytes;
+use malachitebft_core_consensus::LocallyProposedValue;
 use malachitebft_core_types::{CommitCertificate, LinearTimeouts, NilOrVal, Round, Validity};
 
-use crate::decided_value::DecidedValue;
 use crate::{Address, Genesis, Height, Proposal, TestContext, ValidatorSet, Value, ValueId, Vote};
 
 pub trait Middleware: fmt::Debug + Send + Sync {
-    fn get_decided_value(&self, _height: Height) -> Option<DecidedValue> {
-        None
-    }
-
     fn get_validator_set(
         &self,
         _ctx: &TestContext,
@@ -96,17 +92,56 @@ pub trait Middleware: fmt::Debug + Send + Sync {
         false
     }
 
-    fn on_commit(
-        &self,
-        _ctx: &TestContext,
-        _certificate: &CommitCertificate<TestContext>,
-        _proposal: &ProposedValue<TestContext>,
-    ) -> Result<(), eyre::Report> {
-        Ok(())
+    /// If true, the synced value decode is treated as a failure attributable to
+    /// the peer (e.g. undecodable bytes), reported as `SyncedValueOutcome::PeerFault`.
+    fn fail_synced_value_decode(&self, _ctx: &TestContext, _height: Height, _round: Round) -> bool {
+        false
     }
 
-    /// If true, the synced value decode is treated as a failure.
-    fn fail_synced_value_decode(&self, _ctx: &TestContext, _height: Height, _round: Round) -> bool {
+    /// If true, processing the synced value is treated as a local/transient
+    /// failure (e.g. the execution layer being temporarily unavailable),
+    /// reported as `SyncedValueOutcome::LocalTransientError`. Unlike a decode
+    /// failure, the peer is not at fault and must not be penalized.
+    fn fail_synced_value_processing(
+        &self,
+        _ctx: &TestContext,
+        _height: Height,
+        _round: Round,
+    ) -> bool {
+        false
+    }
+
+    /// Replacement bytes for a synced value, standing in for a peer that serves
+    /// bytes the commit certificate does not cover. The returned bytes decode
+    /// to a value whose id differs from the certificate's.
+    fn replace_synced_value_bytes(
+        &self,
+        _ctx: &TestContext,
+        _height: Height,
+        _round: Round,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    /// Round the application replies with for a synced value. The application
+    /// still stores the value at the round of the commit certificate.
+    fn synced_value_reply_round(&self, _ctx: &TestContext, _height: Height, round: Round) -> Round {
+        round
+    }
+
+    /// Called when a synced value decodes to an id the commit certificate does
+    /// not cover, before the application reports the peer-attributable fault.
+    fn on_synced_value_id_mismatch(&self, _ctx: &TestContext, _height: Height, _round: Round) {}
+
+    /// Called whenever the application is asked to verify vote extensions, with
+    /// how many arrived in the batch. A live precommit carries exactly one; a
+    /// commit certificate carries one per validator that signed it.
+    fn on_verify_vote_extensions(&self, _ctx: &TestContext, _count: usize) {}
+
+    /// If true, the signer returns an error for the vote or proposal at this
+    /// height and round, standing in for a remote signer that is not reachable.
+    /// Unlike a refusal, the signer gives no answer.
+    fn fail_signing(&self, _height: Height, _round: Round) -> bool {
         false
     }
 }
