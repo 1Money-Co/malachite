@@ -697,6 +697,33 @@ where
     Ok(())
 }
 
+/// Return the locally unbuffered suffix of a response to the next request pass.
+/// Keep the accepted prefix reserved and leave the responding peer's score alone.
+pub fn release_unbuffered_suffix<Ctx: Context>(
+    state: &mut State<Ctx>,
+    request_id: &OutboundRequestId,
+    first_missing: Ctx::Height,
+) {
+    let Some(entry) = state
+        .pending_requests
+        .get_mut(request_id)
+        .filter(|entry| !entry.inflight && entry.range.contains(&first_missing))
+    else {
+        return;
+    };
+
+    let start = *entry.range.start();
+    if first_missing == start {
+        state.pending_requests.remove(request_id);
+    } else {
+        let last_buffered = first_missing
+            .decrement()
+            .expect("height follows the range start");
+        entry.range = start..=last_buffered;
+    }
+    set_sync_height(state, min(state.sync_height, first_missing));
+}
+
 pub async fn on_invalid_value_response<Ctx>(
     co: Co<Ctx>,
     state: &mut State<Ctx>,

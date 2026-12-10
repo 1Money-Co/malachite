@@ -416,7 +416,7 @@ impl<V> BufferedValue<V> {
 /// A queue of buffered sync values for heights ahead of consensus, keyed by height.
 type SyncQueue<Ctx> = BoundedQueue<<Ctx as Context>::Height, BufferedValue<CoreValueResponse<Ctx>>>;
 
-/// Drop everything still buffered from the request that served a faulty value.
+/// Drop everything still buffered from an invalidated or superseded request.
 fn purge_values_from_request<H: Ord, V>(
     sync_queue: &mut BoundedQueue<H, BufferedValue<V>>,
     request_id: &OutboundRequestId,
@@ -498,6 +498,7 @@ struct HandlerState<'a, Ctx: Context> {
     inbound: &'a mut InboundRequests,
     /// Buffer for sync responses for heights ahead of consensus, keyed by height.
     sync_queue: &'a mut SyncQueue<Ctx>,
+    unbuffered_suffix: Option<(OutboundRequestId, Ctx::Height)>,
     /// The current consensus height according to the last processed input.
     consensus_height: Ctx::Height,
     /// Admission-permits handle (concurrent + pending capacity).
@@ -594,24 +595,44 @@ where
             inflight: &mut state.inflight,
             inbound: &mut state.inbound,
             sync_queue: &mut state.sync_queue,
+            unbuffered_suffix: None,
             consensus_height: state.sync.consensus_height,
             inbound_admission_permits: state.inbound_admission_permits.clone(),
             inbound_execution_permits: state.inbound_execution_permits.clone(),
             history_min_height: state.sync.history_min_height,
         };
 
-        malachitebft_sync::process!(
-            input: input,
-            state: &mut state.sync,
-            metrics: &self.metrics,
-            with: effect => {
-                self.handle_effect(
-                    myself,
-                    &mut handler_state,
-                    effect,
-                ).await
-            }
-        )
+        let result = async {
+            malachitebft_sync::process!(
+                input: input,
+                state: &mut state.sync,
+                metrics: &self.metrics,
+                with: effect => {
+                    self.handle_effect(
+                        myself,
+                        &mut handler_state,
+                        effect,
+                    ).await
+                }
+            )
+        }
+        .await;
+
+        // The core records the peer's response first. Return any locally rejected
+        // suffix to the frontier for a later request pass, without blaming the peer.
+        if let Some((request_id, height)) = handler_state.unbuffered_suffix {
+            sync::handle::release_unbuffered_suffix(&mut state.sync, &request_id, height);
+        }
+        result
+    }
+
+    fn purge_request_values(&self, state: &mut State<Ctx>, request_id: &OutboundRequestId) {
+        let removed = purge_values_from_request(&mut state.sync_queue, request_id);
+        if removed > 0 {
+            debug!(%request_id, removed, "Removed buffered values from abandoned request");
+            self.metrics
+                .sync_queue_updated(state.sync_queue.len(), state.sync_queue.size());
+        }
     }
 
     /// Release a pending inbound request: abort its in-flight host call, cancel
@@ -883,18 +904,29 @@ where
 
                 // The value is for a height ahead of consensus, buffer it for later processing when we reach that height.
                 Ordering::Greater => {
-                    let buffered_value = BufferedValue::new(request_id.clone(), value);
-                    match state.sync_queue.push(height, buffered_value) {
-                        Ok(()) => buffered.push(height),
-                        Err(PushRejection::PerKeyFull) => warn!(
-                            %peer_id, %request_id, %height,
-                            "Failed to buffer sync response, per-height capacity reached"
-                        ),
-                        Err(PushRejection::QueueFull) => warn!(
-                            %peer_id, %request_id, %height,
-                            "Failed to buffer sync response, queue-height capacity reached"
-                        ),
+                    let existing = state.sync_queue.get(&height);
+                    if existing
+                        .iter()
+                        .any(|buffered| buffered.request_id == request_id)
+                    {
+                        continue;
                     }
+
+                    // BoundedQueue::push can evict a higher height. Its request still
+                    // owns that value, so stop admitting the new batch when full.
+                    let result = if existing.is_empty() && state.sync_queue.is_full() {
+                        Err(PushRejection::QueueFull)
+                    } else {
+                        state
+                            .sync_queue
+                            .push(height, BufferedValue::new(request_id.clone(), value))
+                    };
+                    if let Err(reason) = result {
+                        warn!(%peer_id, %request_id, %height, ?reason, "Releasing locally unbuffered sync suffix");
+                        state.unbuffered_suffix = Some((request_id.clone(), height));
+                        break;
+                    }
+                    buffered.push(height);
                 }
 
                 // The value is for the current consensus height, process it immediately.
@@ -1323,16 +1355,7 @@ where
                 // Drop the values still buffered from the request that supplied the faulty
                 // one, so the height advance does not drain them to consensus. Requests
                 // that have since taken over any of those heights keep their values.
-                let removed = purge_values_from_request(&mut state.sync_queue, &request_id);
-
-                if removed > 0 {
-                    debug!(
-                        %peer, %height, %request_id, removed,
-                        "Removed buffered values from invalidated request"
-                    );
-                    self.metrics
-                        .sync_queue_updated(state.sync_queue.len(), state.sync_queue.size());
-                }
+                self.purge_request_values(state, &request_id);
 
                 self.process_input(
                     &myself,
@@ -1425,12 +1448,17 @@ where
                     // The retry attempt was already counted when the engine
                     // actor received `Msg::LocalTransientError`.
                     Timeout::Retry(height, request_id) => {
-                        self.process_input(
-                            &myself,
-                            state,
-                            sync::Input::LocalTransientError(height, request_id),
-                        )
-                        .await?;
+                        let result = self
+                            .process_input(
+                                &myself,
+                                state,
+                                sync::Input::LocalTransientError(height, request_id.clone()),
+                            )
+                            .await;
+                        if !state.sync.pending_requests.contains_key(&request_id) {
+                            self.purge_request_values(state, &request_id);
+                        }
+                        result?;
                     }
                 }
             }
@@ -1683,7 +1711,7 @@ where
 #[cfg(test)]
 mod tests {
     use malachitebft_test::codec::json::JsonCodec;
-    use malachitebft_test::TestContext;
+    use malachitebft_test::{Height, TestContext};
 
     use super::*;
     use crate::util::test_actors::spawn_ignore_actor;
@@ -1719,6 +1747,302 @@ mod tests {
 
             Ok(())
         }
+    }
+
+    struct RecordRequests;
+
+    #[async_trait]
+    impl Actor for RecordRequests {
+        type Msg = NetworkMsg<TestContext>;
+        type State = usize;
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<usize, ActorProcessingErr> {
+            Ok(0)
+        }
+
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            msg: Self::Msg,
+            next: &mut usize,
+        ) -> Result<(), ActorProcessingErr> {
+            if let NetworkMsg::OutgoingRequest(_, _, reply_to) = msg {
+                *next += 1;
+                let _ = reply_to.send(OutboundRequestId::new(next.to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordMessages<M>(std::marker::PhantomData<fn(M)>);
+
+    #[async_trait]
+    impl<M: ractor::Message> Actor for RecordMessages<M> {
+        type Msg = M;
+        type State = mpsc::UnboundedSender<M>;
+        type Arguments = Self::State;
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<M>,
+            sender: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(sender)
+        }
+
+        async fn handle(
+            &self,
+            _: ActorRef<M>,
+            msg: M,
+            sender: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            let _ = sender.send(msg);
+            Ok(())
+        }
+    }
+
+    async fn record_messages<M: ractor::Message>() -> (ActorRef<M>, mpsc::UnboundedReceiver<M>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (actor, _) = Actor::spawn(None, RecordMessages(std::marker::PhantomData), sender)
+            .await
+            .unwrap();
+        (actor, receiver)
+    }
+
+    struct RetryFixture {
+        sync: Sync<TestContext, JsonCodec>,
+        myself: SyncRef<TestContext>,
+        state: State<TestContext>,
+        peer: PeerId,
+        mailbox: mpsc::UnboundedReceiver<Msg<TestContext>>,
+        consensus: mpsc::UnboundedReceiver<ConsensusMsg<TestContext>>,
+    }
+
+    impl RetryFixture {
+        async fn new() -> Self {
+            let (network, _) = Actor::spawn(None, RecordRequests, ()).await.unwrap();
+            let (consensus, responses) = record_messages().await;
+            let (myself, mailbox) = record_messages().await;
+            let sync = Sync::new(
+                TestContext::new(),
+                network,
+                spawn_ignore_actor().await,
+                consensus,
+                Params {
+                    status_update_interval: Duration::ZERO,
+                    request_timeout: Duration::from_secs(30),
+                },
+                JsonCodec,
+                sync::Config {
+                    parallel_requests: 1,
+                    batch_size: 2,
+                    ..sync::Config::default()
+                },
+                sync::Metrics::default(),
+                tracing::Span::none(),
+            );
+            let state = sync.pre_start(myself.clone(), ()).await.unwrap();
+            let mut fixture = Self {
+                sync,
+                myself,
+                state,
+                peer: PeerId::random(),
+                mailbox,
+                consensus: responses,
+            };
+            fixture.send(Msg::StartedHeight(Height::new(1))).await;
+            fixture
+                .send(Msg::NetworkEvent(NetworkEvent::Status(
+                    fixture.peer,
+                    Status::new(Height::new(2), Height::new(1)),
+                )))
+                .await;
+            fixture
+        }
+
+        async fn send(&mut self, msg: Msg<TestContext>) {
+            self.sync
+                .handle_msg(self.myself.clone(), msg, &mut self.state)
+                .await
+                .unwrap();
+        }
+
+        async fn wait_for_retry(&mut self) {
+            let timeout = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let msg = self.mailbox.recv().await.unwrap();
+                    if matches!(msg, Msg::TimeoutElapsed(_)) {
+                        break msg;
+                    }
+                }
+            })
+            .await
+            .expect("retry timer must fire");
+            self.send(timeout).await;
+        }
+
+        fn active_request(&self, height: u64) -> OutboundRequestId {
+            self.state
+                .sync
+                .get_request_id_by(Height::new(height))
+                .expect("height should have a request")
+                .0
+        }
+
+        async fn respond(&mut self, request: OutboundRequestId, heights: RangeInclusive<u64>) {
+            let start = Height::new(*heights.start());
+            let values = heights.map(sync_raw_value).collect();
+            self.send(Msg::NetworkEvent(NetworkEvent::SyncResponse(
+                request,
+                self.peer,
+                Some(Response::ValueResponse(sync::ValueResponse::new(
+                    start, values,
+                ))),
+            )))
+            .await;
+        }
+
+        async fn expect_value(&mut self, request: &OutboundRequestId, height: u64) {
+            let msg = tokio::time::timeout(Duration::from_secs(2), self.consensus.recv())
+                .await
+                .expect("value must reach consensus")
+                .unwrap();
+            assert!(matches!(msg, ConsensusMsg::ProcessSyncResponse(id, value)
+                if &id == request && value.certificate.height == Height::new(height)));
+        }
+    }
+
+    fn sync_raw_value(height: u64) -> RawDecidedValue<TestContext> {
+        RawDecidedValue::new(
+            bytes::Bytes::from_static(b"value"),
+            malachitebft_core_types::ExtendedCommitCertificate {
+                height: Height::new(height),
+                round: malachitebft_core_types::Round::ZERO,
+                value_id: malachitebft_test::ValueId::new(height),
+                commit_signatures: vec![],
+            },
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_batch_retries_deliver_the_current_reservation_at_the_next_height() {
+        let mut fixture = RetryFixture::new().await;
+        let original = fixture.active_request(1);
+        for _ in 0..sync_queue_capacity(&fixture.sync.sync_config) {
+            let failed = fixture.active_request(1);
+            fixture.respond(failed.clone(), 1..=2).await;
+            fixture.expect_value(&failed, 1).await;
+            fixture
+                .send(Msg::LocalTransientError(Height::new(1), failed.clone()))
+                .await;
+            fixture.wait_for_retry().await;
+            assert_ne!(fixture.active_request(1), failed);
+        }
+
+        let current = fixture.active_request(1);
+        fixture.respond(current.clone(), 1..=2).await;
+        fixture.expect_value(&current, 1).await;
+        fixture
+            .send(Msg::LocalTransientError(Height::new(2), original))
+            .await;
+        fixture.send(Msg::Decided(Height::new(1))).await;
+        fixture.send(Msg::StartedHeight(Height::new(2))).await;
+        fixture.expect_value(&current, 2).await;
+
+        // The host also fails once at the next height, then recovers.
+        fixture
+            .send(Msg::LocalTransientError(Height::new(2), current.clone()))
+            .await;
+        fixture.wait_for_retry().await;
+        let replacement = fixture.active_request(2);
+        assert_ne!(replacement, current);
+        fixture.respond(replacement.clone(), 2..=2).await;
+        fixture.expect_value(&replacement, 2).await;
+        fixture.send(Msg::Decided(Height::new(2))).await;
+        assert_eq!(fixture.state.sync.tip_height, Height::new(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_queue_suffix_can_be_requested_again_without_losing_buffered_values() {
+        for occupied_height in [2, 3] {
+            let mut fixture = RetryFixture::new().await;
+            let current = fixture.active_request(1);
+            let occupied = OutboundRequestId::new("earlier");
+            fixture.state.sync_queue = SyncQueue::new(1, 1);
+            fixture
+                .state
+                .sync_queue
+                .push(
+                    Height::new(occupied_height),
+                    BufferedValue::new(
+                        occupied.clone(),
+                        sync_raw_value(occupied_height).to_core(fixture.peer),
+                    ),
+                )
+                .unwrap();
+            if occupied_height == 3 {
+                fixture.state.sync.update_request(
+                    occupied,
+                    fixture.peer,
+                    Height::new(3)..=Height::new(3),
+                    Default::default(),
+                    false,
+                );
+            }
+
+            fixture.respond(current.clone(), 1..=2).await;
+            fixture.expect_value(&current, 1).await;
+            assert_eq!(fixture.active_request(1), current);
+            assert!(fixture
+                .state
+                .sync
+                .get_request_id_by(Height::new(2))
+                .is_none());
+            assert_eq!(
+                fixture
+                    .state
+                    .sync_queue
+                    .take(&Height::new(occupied_height))
+                    .count(),
+                1
+            );
+
+            fixture.send(Msg::Decided(Height::new(1))).await;
+            fixture.send(Msg::StartedHeight(Height::new(2))).await;
+            let replacement = fixture.active_request(2);
+            assert_ne!(replacement, current);
+            fixture.respond(replacement.clone(), 2..=2).await;
+            fixture.expect_value(&replacement, 2).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_keeps_the_active_requests_usable_copy() {
+        let mut fixture = RetryFixture::new().await;
+        let current = fixture.active_request(1);
+        let height = Height::new(2);
+        fixture.state.sync_queue = SyncQueue::new(1, 1);
+        fixture
+            .state
+            .sync_queue
+            .push(
+                height,
+                BufferedValue::new(current.clone(), sync_raw_value(2).to_core(fixture.peer)),
+            )
+            .unwrap();
+
+        fixture.respond(current.clone(), 1..=2).await;
+        fixture.expect_value(&current, 1).await;
+        assert_eq!(fixture.active_request(2), current);
+        assert_eq!(fixture.state.sync_queue.size(), 1);
+        fixture.send(Msg::Decided(Height::new(1))).await;
+        fixture.send(Msg::StartedHeight(height)).await;
+        fixture.expect_value(&current, 2).await;
     }
 
     type TestTipProbes = TipProbes<u64, &'static str>;

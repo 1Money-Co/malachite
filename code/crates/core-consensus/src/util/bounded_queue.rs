@@ -135,6 +135,11 @@ where
         }
     }
 
+    /// Return the buffered values for `index`, in insertion order.
+    pub fn get(&self, index: &I) -> &[T] {
+        self.queue.get(index).map_or(&[], Vec::as_slice)
+    }
+
     /// Take all entries with indices equal to `index` and return them.
     pub fn take(&mut self, index: &I) -> impl Iterator<Item = T> {
         self.queue
